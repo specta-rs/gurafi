@@ -535,12 +535,16 @@ fn subscription_authorizer_call_count() {
     assert!(responses.iter().all(|response| response.errors.is_empty()));
     assert_eq!(
         authorizer.calls.load(Ordering::SeqCst),
-        1,
-        "setup authorization is enough for the root field; events must not re-authorize it"
+        3,
+        "setup plus each event must authorize the root field (permission may be revoked since setup)"
     );
     assert_eq!(
         authorizer.seen.lock().unwrap().as_slice(),
-        ["Subscription.tick"]
+        [
+            "Subscription.tick",
+            "Subscription.tick",
+            "Subscription.tick"
+        ]
     );
 }
 

@@ -169,7 +169,23 @@ macro_rules! impl_float {
             impl FromValue for $ty {
                 fn from_value(value: &Value) -> Result<Self, GraphQLError> {
                     match value {
-                        Value::Float(number) => Ok(*number as $ty),
+                        Value::Float(number) => {
+                            let converted = *number as $ty;
+                            // A finite f64 outside `f32`'s range (e.g. `1e39`) silently
+                            // saturates to ±infinity when cast. GraphQL `Float` must be
+                            // finite, so reject that cast instead of handing the resolver a
+                            // value the client never sent. The `number.is_finite()` guard
+                            // keeps `f64` (and non-finite inputs) behaving exactly as before.
+                            if number.is_finite() && !converted.is_finite() {
+                                Err(GraphQLError::new(format!(
+                                    "{} is outside the range of GraphQL `Float` for `{}`.",
+                                    number,
+                                    stringify!($ty)
+                                )))
+                            } else {
+                                Ok(converted)
+                            }
+                        }
                         Value::Int(number) => Ok(*number as $ty),
                         Value::BigInt(number) => Ok(**number as $ty),
                         other => Err(GraphQLError::new(format!(
