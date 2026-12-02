@@ -257,7 +257,8 @@ impl<T> Connection<T> {
         Ok(Self {
             edges,
             page_info,
-            total_count: Some(items.len() as i32),
+            // Omit when the length cannot be represented as a GraphQL Int.
+            total_count: i32::try_from(items.len()).ok(),
         })
     }
 
@@ -379,7 +380,8 @@ impl<T> Connection<T> {
         Ok(Self {
             edges,
             page_info,
-            total_count: Some(items.len() as i32),
+            // Omit when the length cannot be represented as a GraphQL Int.
+            total_count: i32::try_from(items.len()).ok(),
         })
     }
 }
