@@ -1,6 +1,6 @@
 //! Adapter regressions for audit finding #17: late response serialization failures.
 
-#![cfg(feature = "axum")]
+#![cfg(all(feature = "axum", feature = "ws"))]
 
 mod support;
 

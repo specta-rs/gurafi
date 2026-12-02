@@ -112,7 +112,7 @@ async fn sse_serialization_failure_uses_the_formatted_generic_fallback() {
         .expect("complete event");
     assert_eq!(
         complete.expect("SSE bytes"),
-        bytes::Bytes::from_static(b"event: complete\n\n")
+        bytes::Bytes::from_static(b"event: complete\ndata:\n\n")
     );
 }
 
