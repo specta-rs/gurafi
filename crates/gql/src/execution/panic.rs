@@ -12,11 +12,17 @@
 //!
 //! The success path adds no allocation: the resolver future is already boxed, and the isolation
 //! is a wrapper around polling it plus a `match` on the result. The error (and its extension
-//! object) is only built when a panic was actually caught. The panic payload is never formatted
-//! and is intentionally forgotten rather than dropped: an arbitrary payload can contain multiple
-//! panicking destructors, and a double panic during `Drop` aborts the process even inside
-//! `catch_unwind`. Isolation therefore takes precedence over reclaiming exceptional payload
-//! allocations.
+//! object) is only built when a panic was actually caught. The panic payload is never formatted,
+//! and an arbitrary payload is intentionally forgotten rather than dropped: it can contain
+//! multiple panicking destructors, and a double panic during `Drop` aborts the process even
+//! inside `catch_unwind`. Isolation therefore takes precedence over reclaiming exceptional
+//! payload allocations.
+//!
+//! The two payload types the standard panic macros produce are the exception. `panic!("literal")`
+//! yields a `Box<dyn Any + Send>` wrapping `&'static str` and `panic!("{formatted}")` yields one
+//! wrapping `String`. Both destructors are infallible, so they cannot double-panic and are
+//! reclaimed. That matters because a resolver may panic with an input-derived formatted message,
+//! and leaking one allocation per request would otherwise grow the process without bound.
 //!
 //! `catch_unwind` only works when the binary unwinds. A profile with `panic = "abort"` aborts on
 //! the first panic before any of this can run; see the crate documentation.
@@ -62,9 +68,26 @@ fn caught<T>(result: Result<T, Box<dyn Any + Send>>) -> Result<T, GraphQLError> 
 ///
 /// Dropping an arbitrary payload is not safe inside panic isolation: one panicking destructor can
 /// be caught, but a second panic while that drop is already unwinding aborts the process. Panics are
-/// exceptional, so the payload is deliberately leaked rather than risking process termination.
+/// exceptional, so an arbitrary payload is deliberately leaked rather than risking process
+/// termination.
+///
+/// The standard panic payloads are reclaimed instead. A `String` owns a heap buffer that can be
+/// arbitrarily large when the message is derived from input, and `panic!("{formatted}")` wraps one
+/// in every caught payload. Its destructor only frees that buffer and the `Box` allocation, both
+/// infallible, so dropping it cannot panic, let alone double-panic. The other standard payload,
+/// `&'static str`, has no drop glue of its own: dropping its box only frees the small box
+/// allocation. Every other payload type keeps the conservative leak.
 fn discard_payload(payload: Box<dyn Any + Send>) {
-    std::mem::forget(payload);
+    match payload.downcast::<String>() {
+        Ok(message) => drop(message),
+        Err(payload) => {
+            if payload.is::<&'static str>() {
+                drop(payload);
+            } else {
+                std::mem::forget(payload);
+            }
+        }
+    }
 }
 
 /// Run synchronous user resolver code, turning a panic into a field error.
