@@ -3,7 +3,7 @@
 //! Variable usages are collected per operation, expanding fragment spreads, because a variable
 //! used inside a fragment belongs to every operation that reaches that fragment.
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet};
 
 use smallvec::SmallVec;
 
@@ -394,10 +394,16 @@ pub(crate) fn check_variables<'a>(
             &mut usages,
         );
 
+        let limit = options.max_errors;
         let mut undefined = Names::new();
         let mut used = Names::new();
         for usage in &usages {
+            // Every usage must still count as used for the unused-definition check below, so
+            // once the error budget is spent this loop only accumulates state.
             used.insert(usage.name);
+            if limit != 0 && errors.len() >= limit {
+                continue;
+            }
             if definitions.get(usage.name).is_none() && undefined.insert(usage.name) {
                 let message = match operation.name {
                     Some(name) => format!(
@@ -411,6 +417,9 @@ pub(crate) fn check_variables<'a>(
         }
 
         for variable in definitions.iter() {
+            if limit != 0 && errors.len() >= limit {
+                break;
+            }
             if !used.contains(variable.name) {
                 let message = match operation.name {
                     Some(name) => format!(
@@ -423,21 +432,20 @@ pub(crate) fn check_variables<'a>(
             }
         }
 
-        let mut reported: SmallVec<[(&'a str, Location); 4]> = SmallVec::new();
+        let mut reported: FxHashSet<(&'a str, Location)> = FxHashSet::default();
         for usage in &usages {
+            if limit != 0 && errors.len() >= limit {
+                break;
+            }
             let Some(variable) = definitions.get(usage.name) else {
                 continue;
             };
             if allowed_position(variable, usage) {
                 continue;
             }
-            let duplicate = reported
-                .iter()
-                .any(|(name, location)| *name == usage.name && *location == usage.location);
-            if duplicate {
+            if !reported.insert((usage.name, usage.location)) {
                 continue;
             }
-            reported.push((usage.name, usage.location));
             let message =
                 if usage.one_of_field && !matches!(variable.ty, crate::ast::Type::NonNull(_)) {
                     format!(
