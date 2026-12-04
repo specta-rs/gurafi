@@ -14,8 +14,9 @@ repository.workspace = true
 default = ["axum"]
 axum = ["dep:axum", "dep:tokio", "gql/tokio", "tokio/sync", "tokio/time"]
 # Server-sent-event subscriptions (`Accept: text/event-stream`). A transport extension: the
-# GraphQL over HTTP specification does not define subscriptions.
-sse = ["gql/tokio"]
+# GraphQL over HTTP specification does not define subscriptions. SSE can be used without axum,
+# so it enables the timer runtime itself rather than inheriting it from the axum feature.
+sse = ["dep:tokio", "gql/tokio", "tokio/time"]
 # WebSocket subscriptions use the `graphql-transport-ws` protocol, another non-HTTP transport.
 ws = ["axum", "axum/ws"]
 # GraphQL multipart requests (file uploads). A community specification, not part of GraphQL over

@@ -1030,7 +1030,7 @@ fn operation_kind_from_text(
 /// `gql` checks its own deadline between fields so it can report a partial result, but a resolver
 /// that never yields would otherwise run forever. Transports that have a timer runtime wrap the
 /// future and turn an expiry into a normal GraphQL error response.
-#[cfg(feature = "axum")]
+#[cfg(any(feature = "axum", feature = "sse"))]
 #[allow(clippy::result_large_err)]
 async fn timed_subscribe<F>(
     timeout: Duration,
@@ -1056,7 +1056,7 @@ where
     }
 }
 
-#[cfg(not(feature = "axum"))]
+#[cfg(not(any(feature = "axum", feature = "sse")))]
 #[allow(clippy::result_large_err)]
 async fn timed_subscribe<F>(
     _timeout: Duration,
@@ -1070,7 +1070,7 @@ where
         .map_err(|response| (response, ErrorKind::Request, false))
 }
 
-#[cfg(feature = "axum")]
+#[cfg(any(feature = "axum", feature = "sse"))]
 async fn timed<F>(timeout: Duration, future: F) -> Option<gql::Response>
 where
     F: std::future::Future<Output = gql::Response>,
@@ -1081,7 +1081,7 @@ where
     tokio::time::timeout(timeout, future).await.ok()
 }
 
-#[cfg(not(feature = "axum"))]
+#[cfg(not(any(feature = "axum", feature = "sse")))]
 async fn timed<F>(_timeout: Duration, future: F) -> Option<gql::Response>
 where
     F: std::future::Future<Output = gql::Response>,
@@ -1095,7 +1095,7 @@ fn operation_timeout_response(timeout: Duration) -> gql::Response {
     )))
 }
 
-#[cfg(feature = "axum")]
+#[cfg(any(feature = "axum", feature = "sse"))]
 fn subscribe_timeout_response(timeout: Duration) -> gql::Response {
     gql::Response::error(gql::GraphQLError::new(format!(
         "The subscription timed out while starting after {timeout:?}."
