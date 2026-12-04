@@ -16,6 +16,7 @@ use crate::{
     error::GraphQLError,
     schema::Schema,
     types::{Field, Type, TypeKind, TypeRef},
+    validation::NameSet,
 };
 
 /// Inputs for a complexity analysis.
@@ -116,7 +117,7 @@ fn analyze_operation_with_mode(
         variables,
         options,
         fragment_cache: FragmentCache::new(),
-        retained: RetainedBudget::default(),
+        retained: RetainedBudget::new(document_selection_count(document)),
         work: 0,
         breadth: 0,
         mode,
@@ -202,6 +203,49 @@ const MAX_RETAINED_FIELDS: usize = 50_000;
 /// Maximum child-selection references retained across all temporary expansions and cache entries.
 const MAX_RETAINED_SELECTIONS: usize = 100_000;
 
+/// The number of AST [`ast::Selection`] nodes in the document.
+///
+/// Every field, inline fragment and fragment spread counts once, in every operation and fragment
+/// definition. Fields and inline fragments are descended into; fragment spreads are not expanded,
+/// so the total is linear in the document even when fragments spread each other repeatedly.
+fn document_selection_count(document: &ast::Document<'_>) -> usize {
+    let mut count = 0usize;
+    for definition in &document.definitions {
+        match definition {
+            ast::Definition::Operation(operation) => {
+                count =
+                    count.saturating_add(selection_set_selection_count(&operation.selection_set));
+            }
+            ast::Definition::Fragment(fragment) => {
+                count =
+                    count.saturating_add(selection_set_selection_count(&fragment.selection_set));
+            }
+            ast::Definition::TypeSystem(_) => {}
+        }
+    }
+    count
+}
+
+fn selection_set_selection_count(selection_set: &ast::SelectionSet<'_>) -> usize {
+    let mut count = 0usize;
+    for selection in &selection_set.items {
+        count = count.saturating_add(1);
+        match selection {
+            ast::Selection::Field(field) => {
+                if let Some(child) = &field.selection_set {
+                    count = count.saturating_add(selection_set_selection_count(child));
+                }
+            }
+            ast::Selection::InlineFragment(fragment) => {
+                count =
+                    count.saturating_add(selection_set_selection_count(&fragment.selection_set));
+            }
+            ast::Selection::FragmentSpread(_) => {}
+        }
+    }
+    count
+}
+
 /// Whether analysis is accounting for a request or proving a variable-independent safety bound.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnalysisMode {
@@ -211,23 +255,39 @@ enum AnalysisMode {
 
 /// Cumulative allocation budget for the analyzer's merged representation.
 ///
+/// The absolute caps above are a floor. On top of them the budget grows with the number of
+/// selections the document actually contains, so a wide but flat document is allowed to retain
+/// one entry per selection it wrote. Only state that the document cannot account for — the
+/// product of repeated fragment expansion — runs into the cap early.
+///
 /// Charges are not refunded when a temporary expansion is dropped. Repeated copies therefore
 /// cannot make total allocation work unbounded, even when the live representation becomes small
 /// again after a merge.
-#[derive(Default)]
 struct RetainedBudget {
+    field_limit: usize,
+    selection_limit: usize,
     fields: usize,
     selections: usize,
 }
 
 impl RetainedBudget {
+    fn new(selection_count: usize) -> Self {
+        Self {
+            field_limit: MAX_RETAINED_FIELDS.saturating_add(selection_count.saturating_mul(2)),
+            selection_limit: MAX_RETAINED_SELECTIONS
+                .saturating_add(selection_count.saturating_mul(4)),
+            fields: 0,
+            selections: 0,
+        }
+    }
+
     fn reserve(
         &mut self,
         additional_fields: usize,
         additional_selections: usize,
     ) -> Result<(), GraphQLError> {
-        if additional_fields > MAX_RETAINED_FIELDS.saturating_sub(self.fields)
-            || additional_selections > MAX_RETAINED_SELECTIONS.saturating_sub(self.selections)
+        if additional_fields > self.field_limit.saturating_sub(self.fields)
+            || additional_selections > self.selection_limit.saturating_sub(self.selections)
         {
             return Err(GraphQLError::new(
                 "The query retains too many selections to analyse safely.",
@@ -646,7 +706,7 @@ pub(crate) fn static_bound(
         breadth: 0,
     };
     let mut active_fragments = SmallVec::new();
-    let mut keys = SmallVec::new();
+    let mut keys = NameSet::new();
     let bound = analyzer
         .analyze_selection(
             operation.selection_set.items.iter(),
@@ -721,7 +781,7 @@ impl<'a, 'document, 'source> StaticAnalyzer<'a, 'document, 'source> {
         scope: &Arc<str>,
         depth: usize,
         active_fragments: &mut SmallVec<[&'source str; 8]>,
-        keys: &mut SmallVec<[&'source str; 16]>,
+        keys: &mut NameSet<'source>,
     ) -> Result<StaticBound, ()>
     where
         I: IntoIterator<Item = &'document ast::Selection<'source>>,
@@ -738,13 +798,7 @@ impl<'a, 'document, 'source> StaticAnalyzer<'a, 'document, 'source> {
 
             match selection {
                 ast::Selection::Field(field) => {
-                    let response_key = field.response_key();
-                    if !keys
-                        .iter()
-                        .any(|known| crate::types::names_eq(known, response_key))
-                    {
-                        keys.push(response_key);
-                    }
+                    keys.insert(field.response_key());
                     // Every field occurrence is charged; the exact analysis merges duplicates, so
                     // charging each one can only over-estimate.
                     bound.add(0, u64::from(FIELD_COST));
@@ -770,7 +824,7 @@ impl<'a, 'document, 'source> StaticAnalyzer<'a, 'document, 'source> {
                     };
                     let shift = list_depth(&return_type);
                     let named_type = return_type.named_type().clone();
-                    let mut child_keys = SmallVec::new();
+                    let mut child_keys = NameSet::new();
                     let inner = self.analyze_selection(
                         selection_set.items.iter(),
                         &named_type,
@@ -778,7 +832,7 @@ impl<'a, 'document, 'source> StaticAnalyzer<'a, 'document, 'source> {
                         active_fragments,
                         &mut child_keys,
                     )?;
-                    self.breadth = self.breadth.max(distinct_keys(&child_keys));
+                    self.breadth = self.breadth.max(child_keys.len());
                     bound.merge_shifted(inner, shift);
                 }
                 ast::Selection::FragmentSpread(spread) => {
@@ -829,7 +883,7 @@ impl<'a, 'document, 'source> StaticAnalyzer<'a, 'document, 'source> {
                 }
             }
         }
-        self.breadth = self.breadth.max(distinct_keys(keys));
+        self.breadth = self.breadth.max(keys.len());
         Ok(bound)
     }
 }
@@ -839,19 +893,6 @@ impl<'a, 'document, 'source> StaticAnalyzer<'a, 'document, 'source> {
 /// `execute_operation` always analyses with `field_cost: 1`; keeping the constant named here
 /// avoids silently diverging if that ever changes.
 const FIELD_COST: u32 = 1;
-
-fn distinct_keys(keys: &[&str]) -> usize {
-    let mut distinct: SmallVec<[&str; 16]> = SmallVec::new();
-    for key in keys {
-        if !distinct
-            .iter()
-            .any(|known| crate::types::names_eq(known, key))
-        {
-            distinct.push(key);
-        }
-    }
-    distinct.len()
-}
 
 /// The number of list wrappers around a type, which is the exponent of its list multiplier.
 fn list_depth(ty: &TypeRef) -> usize {

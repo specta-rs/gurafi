@@ -347,6 +347,14 @@ impl<'a> NameSet<'a> {
         true
     }
 
+    /// The number of names in the set.
+    pub(crate) fn len(&self) -> usize {
+        match &self.large {
+            Some(large) => large.len(),
+            None => self.small.len(),
+        }
+    }
+
     /// Remove a name from the set.
     pub(crate) fn remove(&mut self, name: &str) {
         if let Some(large) = &mut self.large {

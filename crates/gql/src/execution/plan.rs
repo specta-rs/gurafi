@@ -697,6 +697,9 @@ impl<'a> Builder<'a, '_, '_> {
             (source.root_sets.clone(), source.nodes.clone())
         };
         let mut groups: Vec<FieldGroup<'a>> = Vec::new();
+        // Response keys are unique per group, so a hash index keeps wide selections linear
+        // instead of scanning every existing group for each field.
+        let mut group_index: FxHashMap<&'a str, usize> = FxHashMap::default();
         let mut visited: SmallVec<[&'a str; 8]> = SmallVec::new();
         let mut work = 0u64;
         let mut tasks: SmallVec<[(u32, Name); 4]> = SmallVec::new();
@@ -716,6 +719,7 @@ impl<'a> Builder<'a, '_, '_> {
                 &[],
                 &mut visited,
                 &mut groups,
+                &mut group_index,
                 0,
                 &mut work,
             )?;
@@ -894,6 +898,7 @@ fn visit_selection_set<'s, 'a>(
     inherited: &[Requirement<'a>],
     visited: &mut SmallVec<[&'a str; 8]>,
     groups: &mut Vec<FieldGroup<'a>>,
+    group_index: &mut FxHashMap<&'a str, usize>,
     depth: usize,
     work: &mut u64,
 ) -> Result<(), PlanError> {
@@ -911,7 +916,14 @@ fn visit_selection_set<'s, 'a>(
                 let mut requirements: Vec<Requirement<'a>> = Vec::new();
                 requirements.extend(inherited.iter().copied());
                 requirements.extend(own.iter().copied());
-                add_field(groups, fields, object_type, field, requirements);
+                add_field(
+                    groups,
+                    group_index,
+                    fields,
+                    object_type,
+                    field,
+                    requirements,
+                );
             }
             ast::Selection::InlineFragment(fragment) => {
                 if let Some(condition) = fragment.type_condition {
@@ -933,6 +945,7 @@ fn visit_selection_set<'s, 'a>(
                     &combined,
                     visited,
                     groups,
+                    group_index,
                     depth,
                     work,
                 )?;
@@ -977,6 +990,7 @@ fn visit_selection_set<'s, 'a>(
                     inherited,
                     visited,
                     groups,
+                    group_index,
                     depth + 1,
                     work,
                 )?;
@@ -991,17 +1005,15 @@ fn visit_selection_set<'s, 'a>(
 /// The node is cloned into the plan's field interner; the walk itself only ever reads the document.
 fn add_field<'a>(
     groups: &mut Vec<FieldGroup<'a>>,
+    group_index: &mut FxHashMap<&'a str, usize>,
     fields: &mut FxHashMap<usize, Arc<ast::Field<'a>>>,
     object_type: &ObjectType,
     field: &ast::Field<'a>,
     requirements: Vec<Requirement<'a>>,
 ) {
     let response_key = field.response_key();
-    let index = match groups
-        .iter()
-        .position(|group| names_eq(group.response_key, response_key))
-    {
-        Some(index) => index,
+    let index = match group_index.get(response_key) {
+        Some(index) => *index,
         None => {
             let field_index = object_type
                 .fields
@@ -1016,7 +1028,9 @@ fn add_field<'a>(
                 args: None,
                 property: None,
             });
-            groups.len() - 1
+            let index = groups.len() - 1;
+            group_index.insert(response_key, index);
+            index
         }
     };
     groups[index].nodes.push(PlanNode {
