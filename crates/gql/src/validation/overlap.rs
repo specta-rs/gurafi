@@ -6,7 +6,9 @@
 //! operations are not rechecked exponentially often. An aggregate comparison budget bounds the
 //! work done by both direct and recursively merged selection sets.
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::hash::{Hash, Hasher};
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet, FxHasher};
 
 use smallvec::SmallVec;
 
@@ -77,6 +79,113 @@ fn group_entries<'a>(entries: Entries<'a>) -> SmallVec<[Group<'a>; 8]> {
         }
     }
     groups
+}
+
+/// Hash an argument list so equivalent leaves share a deduplication bucket.
+///
+/// Argument order is ignored, matching [`same_arguments`]. The hash is only a bucket: callers
+/// must still confirm equality with [`same_arguments`] so collisions cannot hide a conflict.
+fn hash_arguments(arguments: &[Argument<'_>]) -> u64 {
+    let mut combined = arguments.len() as u64;
+    for argument in arguments {
+        let mut hasher = FxHasher::default();
+        argument.name.hash(&mut hasher);
+        hash_value(&argument.value, &mut hasher);
+        combined = combined.wrapping_add(hasher.finish());
+    }
+    combined
+}
+
+fn hash_value(value: &Value<'_>, hasher: &mut FxHasher) {
+    match value {
+        Value::Variable(name) => {
+            0u8.hash(hasher);
+            name.hash(hasher);
+        }
+        Value::Int(value) => {
+            1u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::Float(value) => {
+            2u8.hash(hasher);
+            value.to_bits().hash(hasher);
+        }
+        Value::String(value) => {
+            3u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::Boolean(value) => {
+            4u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::Null => 5u8.hash(hasher),
+        Value::Enum(value) => {
+            6u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::List(values) => {
+            7u8.hash(hasher);
+            values.len().hash(hasher);
+            for value in values {
+                hash_value(value, hasher);
+            }
+        }
+        Value::Object(fields) => {
+            8u8.hash(hasher);
+            fields.len().hash(hasher);
+            // Object fields are order-insensitive, so combine their hashes commutatively.
+            let mut combined = 0u64;
+            for field in fields {
+                let mut field_hasher = FxHasher::default();
+                field.name.hash(&mut field_hasher);
+                hash_value(&field.value, &mut field_hasher);
+                combined = combined.wrapping_add(field_hasher.finish());
+            }
+            combined.hash(hasher);
+        }
+    }
+}
+
+/// Remove equivalent leaf entries from one response-key group, keeping the first representative.
+///
+/// Two leaves are equivalent when their parent type, field name, return type and arguments all
+/// match. Entries with sub-selections are always kept because their children still need to be
+/// compared recursively.
+fn deduplicate_leaves<'a>(entries: &mut SmallVec<[Entry<'a>; 4]>) {
+    if entries.len() < 2 {
+        return;
+    }
+
+    let mut index: HashMap<(&'a str, &'a str, &'a TypeRef, u64), SmallVec<[usize; 2]>> =
+        HashMap::default();
+    let mut kept: SmallVec<[Entry<'a>; 4]> = SmallVec::with_capacity(entries.len());
+
+    for entry in entries.drain(..) {
+        if entry.field.selection_set.is_some() {
+            kept.push(entry);
+            continue;
+        }
+
+        let key = (
+            entry.parent.name().as_ref(),
+            entry.field.name,
+            entry.return_type,
+            hash_arguments(&entry.field.arguments),
+        );
+        let duplicate = index.get(&key).is_some_and(|candidates| {
+            candidates.iter().any(|&position| {
+                same_arguments(&kept[position].field.arguments, &entry.field.arguments)
+            })
+        });
+        if duplicate {
+            continue;
+        }
+
+        index.entry(key).or_default().push(kept.len());
+        kept.push(entry);
+    }
+
+    *entries = kept;
 }
 
 type Visited<'a> = crate::validation::NameSet<'a>;
@@ -266,13 +375,41 @@ impl<'a> State<'a, '_> {
             );
         }
 
-        let left_groups = group_entries(left_entries);
-        let right_groups = group_entries(right_entries);
+        // Collecting both sides is work in its own right, so charge it before the pair loops.
+        // This is what keeps nested documents whose response keys never overlap bounded.
+        if !self.reserve_comparisons(left_entries.len() + right_entries.len()) {
+            return;
+        }
+
+        let mut left_groups = group_entries(left_entries);
+        let mut right_groups = group_entries(right_entries);
+        for (_, group) in &mut left_groups {
+            deduplicate_leaves(group);
+        }
+        for (_, group) in &mut right_groups {
+            deduplicate_leaves(group);
+        }
+
+        // Response keys rarely overlap, and the right side is often much larger than the left.
+        // Indexing it once turns the disjoint-keys case from O(left * right) into O(left + right).
+        let right_index: Option<HashMap<&str, usize>> = (right_groups.len() > LINEAR_INDEX_LIMIT)
+            .then(|| {
+                right_groups
+                    .iter()
+                    .enumerate()
+                    .map(|(position, (key, _))| (*key, position))
+                    .collect()
+            });
 
         for (key, left_group) in &left_groups {
-            let Some((_, right_group)) = right_groups.iter().find(|(known, _)| known == key) else {
+            let right_position = match &right_index {
+                Some(index) => index.get(key).copied(),
+                None => right_groups.iter().position(|(known, _)| known == key),
+            };
+            let Some(position) = right_position else {
                 continue;
             };
+            let (_, right_group) = &right_groups[position];
             let pair_count = left_group.len().saturating_mul(right_group.len());
             if !self.reserve_comparisons(pair_count) {
                 return;
@@ -312,7 +449,10 @@ impl<'a> State<'a, '_> {
         let mut entries = Entries::new();
         self.collect(parent, selection_set, &mut Visited::new(), &mut entries);
 
-        let groups = group_entries(entries);
+        let mut groups = group_entries(entries);
+        for (_, group) in &mut groups {
+            deduplicate_leaves(group);
+        }
         for (key, group) in &groups {
             if !self.reserve_comparisons(unordered_pair_count(group.len())) {
                 return;

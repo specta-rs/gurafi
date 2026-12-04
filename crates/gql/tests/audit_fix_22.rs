@@ -45,7 +45,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn schema() -> Schema {
     Schema::from_sdl(
-        "type Query { x: String left: String right: Int box: Box } type Box { x: String }",
+        "type Query { x: String left: String right: Int box: Box item(id: Int!): String } type Box { x: String item(id: Int!): String }",
     )
     .expect("valid schema")
 }
@@ -116,6 +116,32 @@ fn grouped_duplicate_query(groups: usize, per_group: usize) -> String {
     source
 }
 
+fn distinct_argument_query(count: usize) -> String {
+    let mut source = String::with_capacity(count * 20 + 3);
+    source.push('{');
+    for id in 0..count {
+        write!(&mut source, " k: item(id: {id})").expect("write to query");
+    }
+    source.push_str(" }");
+    source
+}
+
+fn recursive_distinct_argument_query(count: usize) -> String {
+    let mut source = String::with_capacity(count * 40 + 30);
+    for _ in 0..2 {
+        source.push_str(" box: box {");
+        for id in 0..count {
+            write!(&mut source, " k: item(id: {id})").expect("write to query");
+        }
+        source.push_str(" }");
+    }
+    let mut query = String::with_capacity(source.len() + 3);
+    query.push('{');
+    query.push_str(&source);
+    query.push_str(" }");
+    query
+}
+
 fn assert_budget_error(errors: &[GraphQLError], allocated: usize) {
     assert_eq!(errors.len(), 1, "expected one budget error: {errors:?}");
     assert!(
@@ -144,11 +170,30 @@ fn overlap_comparison_budget_covers_direct_and_recursive_pairs() {
     assert_eq!(conflict[0].locations().len(), 2);
 
     let (errors, allocated) = measure_validation(&duplicate_alias_query(4_000));
-    assert_budget_error(&errors, allocated);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        allocated < 128 * 1024 * 1024,
+        "overlap validation allocated {allocated} bytes"
+    );
 
     let (errors, allocated) = measure_validation(&recursive_duplicate_query(2_000));
-    assert_budget_error(&errors, allocated);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        allocated < 128 * 1024 * 1024,
+        "overlap validation allocated {allocated} bytes"
+    );
 
     let (errors, allocated) = measure_validation(&grouped_duplicate_query(10, 150));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        allocated < 128 * 1024 * 1024,
+        "overlap validation allocated {allocated} bytes"
+    );
+
+    // Genuinely distinct selections under one response key must still exhaust the pair budget.
+    let (errors, allocated) = measure_validation(&distinct_argument_query(500));
+    assert_budget_error(&errors, allocated);
+
+    let (errors, allocated) = measure_validation(&recursive_distinct_argument_query(400));
     assert_budget_error(&errors, allocated);
 }
