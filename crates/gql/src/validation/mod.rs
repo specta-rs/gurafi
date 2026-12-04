@@ -13,6 +13,8 @@ mod values;
 mod variables;
 mod visitor;
 
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use smallvec::SmallVec;
@@ -82,123 +84,227 @@ pub fn validate<'a>(
 /// Maximum number of fragments that may be expanded before the document is rejected.
 const MAX_FRAGMENT_CHAIN: usize = 128;
 
+/// Longest acyclic spread path starting at `name`, counting `name` itself.
+///
+/// Memoising the length per fragment means the whole graph costs one visit per fragment and one
+/// per spread edge. A cycle edge returns zero because it cannot extend an acyclic path.
+fn longest_fragment_chain<'a>(
+    name: &'a str,
+    fragments: &HashMap<&'a str, &'a FragmentDefinition<'a>>,
+    memo: &mut HashMap<&'a str, usize>,
+    active: &mut NameSet<'a>,
+) -> usize {
+    if let Some(length) = memo.get(name) {
+        return *length;
+    }
+    if active.contains(name) {
+        return 0;
+    }
+    let Some(fragment) = fragments.get(name) else {
+        return 0;
+    };
+    active.insert(name);
+    let mut spreads = SmallVec::new();
+    collect_spreads(&fragment.selection_set, &mut spreads);
+    let mut longest_child = 0;
+    for spread in spreads {
+        longest_child = longest_child.max(longest_fragment_chain(spread, fragments, memo, active));
+    }
+    active.remove(name);
+    let length = longest_child + 1;
+    memo.insert(name, length);
+    length
+}
+
 fn check_fragment_chain<'a>(
     fragments: &HashMap<&'a str, &'a FragmentDefinition<'a>>,
 ) -> Option<GraphQLError> {
-    fn visit<'a>(
-        fragments: &HashMap<&'a str, &'a FragmentDefinition<'a>>,
-        name: &'a str,
-        depth: usize,
-        path: &mut Vec<&'a str>,
-        seen: &mut HashMap<&'a str, usize>,
-    ) -> Option<GraphQLError> {
-        if depth > MAX_FRAGMENT_CHAIN {
+    let mut memo = HashMap::default();
+    for fragment in fragments.values() {
+        let mut active = NameSet::new();
+        if longest_fragment_chain(fragment.name, fragments, &mut memo, &mut active)
+            > MAX_FRAGMENT_CHAIN
+        {
             return Some(GraphQLError::new(format!(
                 "Fragment nesting exceeds the maximum of {MAX_FRAGMENT_CHAIN}."
             )));
-        }
-        if path.contains(&name) {
-            return None;
-        }
-        if seen.get(name).is_some_and(|previous| *previous >= depth) {
-            return None;
-        }
-        seen.insert(name, depth);
-        let fragment = fragments.get(name)?;
-        path.push(name);
-        let mut spreads = SmallVec::new();
-        collect_spreads(&fragment.selection_set, &mut spreads);
-        for spread in spreads {
-            if let Some(error) = visit(fragments, spread, depth + 1, path, seen) {
-                return Some(error);
-            }
-        }
-        path.pop();
-        None
-    }
-
-    for fragment in fragments.values() {
-        let mut seen = HashMap::default();
-        if let Some(error) = visit(fragments, fragment.name, 1, &mut Vec::new(), &mut seen) {
-            return Some(error);
         }
     }
     None
 }
 
+/// The response keys reachable from one selection set, plus whether any of them repeats.
+///
+/// The set is behind an [`Arc`] so a fragment that only spreads another fragment adopts the
+/// other summary's keys in constant time. Merging uses copy-on-write to keep summaries
+/// independent. Without adoption a document where many fragments spread one wide fragment would
+/// copy that fragment's keys once per spread.
+struct KeySummary<'a> {
+    keys: Arc<HashSet<&'a str>>,
+    repeats: bool,
+}
+
+impl<'a> KeySummary<'a> {
+    fn empty() -> Self {
+        Self {
+            keys: Arc::new(HashSet::default()),
+            repeats: false,
+        }
+    }
+}
+
+/// Above this many key insertions or merges the precheck stops and assumes a repeat.
+///
+/// Returning true only makes `OverlappingFieldsCanBeMerged` run, and that pass has its own
+/// comparison budget, so the fallback can only add work, never miss a conflict.
+const MAX_PRECHECK_WORK: usize = 500_000;
+
 /// Whether any selection set in the document can repeat a response key.
 ///
 /// `OverlappingFieldsCanBeMerged` only reports a conflict for a response key selected more than
 /// once in the same selection set, so a document where every key is unique cannot violate it.
-/// Deciding that costs a single membership test per selection, which is much less than the
-/// type-aware walk the rule needs.
+/// Deciding that costs a membership test per selection, which is much less than the type-aware
+/// walk the rule needs. Fragment summaries are memoised so a fragment spread by many operations
+/// or fragments is expanded once.
 fn may_repeat_response_key<'a>(
     fragments: &HashMap<&'a str, &'a FragmentDefinition<'a>>,
     document: &'a Document<'a>,
 ) -> bool {
+    let mut memo: HashMap<&'a str, KeySummary<'a>> = HashMap::default();
+    let mut work = 0;
     for operation in document.operations() {
-        if set_may_repeat_key(
+        let summary = analyse_repeats(
             fragments,
             &operation.selection_set,
+            &mut memo,
             &mut NameSet::new(),
-            &mut NameSet::new(),
-        ) {
+            &mut work,
+        );
+        if summary.repeats {
             return true;
         }
     }
-    for fragment in document.fragments() {
-        if set_may_repeat_key(
+    for fragment in fragments.values() {
+        if memo.contains_key(fragment.name) {
+            continue;
+        }
+        let mut active = NameSet::new();
+        active.insert(fragment.name);
+        let summary = analyse_repeats(
             fragments,
             &fragment.selection_set,
-            &mut NameSet::new(),
-            &mut NameSet::new(),
-        ) {
+            &mut memo,
+            &mut active,
+            &mut work,
+        );
+        let repeats = summary.repeats;
+        memo.insert(fragment.name, summary);
+        if repeats {
             return true;
         }
     }
     false
 }
 
-/// Whether one selection set, with its fragments expanded, can repeat a response key.
-fn set_may_repeat_key<'a>(
+/// Analyse one selection set, expanding fragments through `memo` and counting work.
+///
+/// `active` holds the fragments currently being expanded. A spread that reaches one of them is a
+/// cycle; it is treated as a repeat, which is conservative and guarantees a cycle can never hide
+/// an overlap.
+fn analyse_repeats<'a>(
     fragments: &HashMap<&'a str, &'a FragmentDefinition<'a>>,
     selection_set: &'a SelectionSet<'a>,
-    visited: &mut NameSet<'a>,
-    keys: &mut NameSet<'a>,
-) -> bool {
+    memo: &mut HashMap<&'a str, KeySummary<'a>>,
+    active: &mut NameSet<'a>,
+    work: &mut usize,
+) -> KeySummary<'a> {
+    let mut summary = KeySummary::empty();
     for selection in &selection_set.items {
+        if *work > MAX_PRECHECK_WORK {
+            summary.repeats = true;
+            return summary;
+        }
         match selection {
             Selection::Field(field) => {
-                let response_key = field.response_key();
-                if !keys.insert(response_key) {
-                    return true;
+                *work += 1;
+                if !Arc::make_mut(&mut summary.keys).insert(field.response_key()) {
+                    summary.repeats = true;
                 }
                 if let Some(child) = &field.selection_set {
-                    if set_may_repeat_key(
-                        fragments,
-                        child,
-                        &mut NameSet::new(),
-                        &mut NameSet::new(),
-                    ) {
-                        return true;
-                    }
+                    // Child keys belong to a nested response object, but fragment summaries and
+                    // the work counter are still shared.
+                    let child_summary = analyse_repeats(fragments, child, memo, active, work);
+                    summary.repeats |= child_summary.repeats;
                 }
             }
             Selection::InlineFragment(fragment) => {
-                if set_may_repeat_key(fragments, &fragment.selection_set, visited, keys) {
-                    return true;
+                let inline_summary =
+                    analyse_repeats(fragments, &fragment.selection_set, memo, active, work);
+                if merge_key_summary(&mut summary, &inline_summary, work) {
+                    summary.repeats = true;
+                    return summary;
                 }
             }
             Selection::FragmentSpread(spread) => {
-                if !visited.insert(spread.name) {
+                if active.contains(spread.name) {
+                    summary.repeats = true;
                     continue;
                 }
-                if let Some(fragment) = fragments.get(spread.name) {
-                    if set_may_repeat_key(fragments, &fragment.selection_set, visited, keys) {
-                        return true;
+                if let Some(cached) = memo.get(spread.name) {
+                    if merge_key_summary(&mut summary, cached, work) {
+                        summary.repeats = true;
+                        return summary;
                     }
+                    continue;
+                }
+                let Some(fragment) = fragments.get(spread.name) else {
+                    continue;
+                };
+                active.insert(spread.name);
+                let fragment_summary =
+                    analyse_repeats(fragments, &fragment.selection_set, memo, active, work);
+                active.remove(spread.name);
+                let exceeded = merge_key_summary(&mut summary, &fragment_summary, work);
+                memo.insert(spread.name, fragment_summary);
+                if exceeded {
+                    summary.repeats = true;
+                    return summary;
                 }
             }
+        }
+    }
+    summary
+}
+
+/// Merge `other` into `summary`, or adopt it outright when `summary` is still empty.
+///
+/// Returns whether the work budget was exceeded. Callers then treat the result as a repeat.
+fn merge_key_summary<'a>(
+    summary: &mut KeySummary<'a>,
+    other: &KeySummary<'a>,
+    work: &mut usize,
+) -> bool {
+    if summary.keys.is_empty() && !summary.repeats {
+        summary.keys = Arc::clone(&other.keys);
+        summary.repeats = other.repeats;
+        *work += 1;
+        return *work > MAX_PRECHECK_WORK;
+    }
+    summary.repeats |= other.repeats;
+    // The same shared key set appearing again selects every key a second time.
+    if Arc::ptr_eq(&summary.keys, &other.keys) {
+        summary.repeats = true;
+        return *work > MAX_PRECHECK_WORK;
+    }
+    let keys = Arc::make_mut(&mut summary.keys);
+    for key in other.keys.iter() {
+        *work += 1;
+        if !keys.insert(*key) {
+            summary.repeats = true;
+        }
+        if *work > MAX_PRECHECK_WORK {
+            summary.repeats = true;
+            return true;
         }
     }
     false
@@ -239,6 +345,16 @@ impl<'a> NameSet<'a> {
             self.large = Some(self.small.iter().copied().collect());
         }
         true
+    }
+
+    /// Remove a name from the set.
+    pub(crate) fn remove(&mut self, name: &str) {
+        if let Some(large) = &mut self.large {
+            large.remove(name);
+        }
+        if let Some(index) = self.small.iter().position(|known| names_eq(known, name)) {
+            self.small.remove(index);
+        }
     }
 }
 
