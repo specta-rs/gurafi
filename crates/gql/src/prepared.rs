@@ -360,15 +360,17 @@ fn prepared_event_handler(
     inner: Arc<PreparedQueryInner>,
     timeout: Option<Duration>,
 ) -> execution::subscription::EventHandler {
-    Arc::new(move |context: Arc<ExecutionContext>, event: crate::Value| {
-        let inner = Arc::clone(&inner);
-        async move {
-            let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
-            let prepared = inner.cell.borrow_dependent();
-            execution::execute_prepared_event(&context, prepared, event, deadline).await
-        }
-        .boxed()
-    })
+    Arc::new(
+        move |context: Arc<ExecutionContext>, event: Result<crate::Value, GraphQLError>| {
+            let inner = Arc::clone(&inner);
+            async move {
+                let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+                let prepared = inner.cell.borrow_dependent();
+                execution::execute_prepared_event(&context, prepared, event, deadline).await
+            }
+            .boxed()
+        },
+    )
 }
 
 /// Execute a prepared query.

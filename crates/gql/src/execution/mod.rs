@@ -365,6 +365,28 @@ pub trait Authorizer: Send + Sync {
     ) -> BoxFuture<'a, Result<(), GraphQLError>> {
         futures::future::ready(self.authorize(context)).boxed()
     }
+
+    /// Whether a denial of the subscription root field on a later event ends the stream.
+    ///
+    /// Every event, including a source-stream error, is re-authorized before delivery. A
+    /// subscription root field is authorized once during setup and again immediately before each
+    /// event is delivered, because a permission may have changed since the subscription started.
+    ///
+    /// By default a denied event returns one error response and the subscription continues. When
+    /// this returns `true`, that denial response is returned and then the stream ends, dropping
+    /// the source stream and any upstream resources it holds. This is useful when a revoked
+    /// permission makes every later event useless, or when the source should not keep running
+    /// after the subscriber has lost access.
+    ///
+    /// A denial during setup is unaffected: setup has no stream to close and always returns a
+    /// setup error response. A source-stream error that is authorized is delivered normally even
+    /// when this returns `true`; only an authorization denial closes the stream.
+    ///
+    /// The default is `false`, so existing authorizers keep the behavior where one denied event
+    /// does not terminate the subscription.
+    fn close_subscription_on_denial(&self) -> bool {
+        false
+    }
 }
 
 /// A GraphQL request.

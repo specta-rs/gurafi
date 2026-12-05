@@ -38,6 +38,7 @@ use super::{
     collect::{self, CollectedFields, Selections},
     panic,
     plan::{self, GroupView, PreparedPlan},
+    subscription::{EventOutcome, event_error_response},
 };
 
 /// How many nested selection-set levels the synchronous default-completion path may enter.
@@ -539,6 +540,141 @@ pub(crate) async fn run_operation<'doc>(
     }
 }
 
+/// The subscription root field as authorization needs to see it.
+///
+/// Setup already proved the operation selects exactly one non-introspection root field, so a
+/// failure here is an engine invariant rather than a client error. Callers fail closed with the
+/// internal error instead of allowing the event through unauthorized.
+struct SubscriptionRoot<'doc> {
+    response_key: &'doc str,
+    location: Location,
+    field: &'doc crate::types::Field,
+    args: Object,
+    field_nodes: SmallVec<[&'doc ast::Field<'doc>; 4]>,
+}
+
+fn subscription_root_internal_error() -> GraphQLError {
+    GraphQLError::new(
+        "Internal error: the subscription root field could not be read for authorization.",
+    )
+}
+
+fn subscription_root<'doc>(
+    context: &'doc ExecutionContext,
+    fragments: Fragments<'doc>,
+    plan: Option<&'doc PreparedPlan<'doc>>,
+    root_type: &'doc ObjectType,
+    operation: &'doc ast::OperationDefinition<'doc>,
+) -> Result<SubscriptionRoot<'doc>, GraphQLError> {
+    let selection_sets = [&operation.selection_set];
+    let selections = Selections::new(&selection_sets, plan.and_then(PreparedPlan::root));
+    let collected = collect::collect_fields_multi(
+        &context.schema,
+        &fragments,
+        &context.variables,
+        root_type,
+        &selections,
+        plan,
+    )
+    .map_err(|_| subscription_root_internal_error())?;
+    let group = collected
+        .view(0, &context.variables, root_type)
+        .ok_or_else(subscription_root_internal_error)?;
+    let node = group
+        .nodes
+        .first()
+        .ok_or_else(subscription_root_internal_error)?;
+    let field = root_type
+        .get_field(node.name)
+        .ok_or_else(subscription_root_internal_error)?;
+    let args = coerce::coerce_argument_values(&context.schema, field, node, &context.variables)
+        .map_err(|_| subscription_root_internal_error())?;
+    Ok(SubscriptionRoot {
+        response_key: group.response_key,
+        location: node.location,
+        field,
+        args,
+        field_nodes: group.nodes.field_node_refs(),
+    })
+}
+
+/// Authorize the subscription's single root field for one source event.
+///
+/// Setup authorized the same field, but a permission may have changed while the subscription was
+/// running, so every event is checked again immediately before delivery. `root_value` is the
+/// event value for a normal source item and `Value::Null` for a source-stream error, mirroring
+/// what a resolver would have seen. With no authorizer this is a no-op and returns immediately.
+///
+/// A structural failure (one setup already ruled out) is reported as an internal error rather than
+/// skipping authorization, so the event fails closed.
+pub(crate) async fn authorize_subscription_root<'doc>(
+    context: &'doc ExecutionContext,
+    fragments: Fragments<'doc>,
+    plan: Option<&'doc PreparedPlan<'doc>>,
+    root_type: &'doc ObjectType,
+    operation: &'doc ast::OperationDefinition<'doc>,
+    root_value: &Value,
+) -> Result<(), GraphQLError> {
+    let Some(authorizer) = &context.authorizer else {
+        return Ok(());
+    };
+    let root = subscription_root(context, fragments.clone(), plan, root_type, operation)?;
+    let path = [PathSegment::field(root.response_key)];
+    let info = ResolveInfo {
+        field_name: root.field.name.as_ref(),
+        parent_type: root_type.name.as_ref(),
+        return_type: &root.field.ty,
+        path: &path,
+        schema: &context.schema,
+        field_nodes: ast::FieldNodes::borrowed(&root.field_nodes),
+        operation: Some(operation),
+        fragments: &fragments,
+        root_value,
+        variables: &context.variables,
+    };
+    let authorization = AuthorizationContext {
+        context,
+        field_name: root.field.name.as_ref(),
+        parent_type: root_type.name.as_ref(),
+        return_type: &root.field.ty,
+        path: &path,
+        args: &root.args,
+        info: &info,
+    };
+    authorizer
+        .authorize_async(&authorization)
+        .await
+        .map_err(|error| locate(error, &path, root.location))
+}
+
+/// Shape an event error using the subscription root field's response key and nullability.
+///
+/// This re-reads the root field so the event and prepared paths share one shape with setup and
+/// ordinary event execution. A structural failure stays an internal error response.
+pub(crate) fn subscription_root_error_response<'doc>(
+    error: GraphQLError,
+    context: &'doc ExecutionContext,
+    fragments: Fragments<'doc>,
+    plan: Option<&'doc PreparedPlan<'doc>>,
+    root_type: &'doc ObjectType,
+    operation: &'doc ast::OperationDefinition<'doc>,
+) -> Response {
+    match subscription_root(context, fragments, plan, root_type, operation) {
+        Ok(root) => event_error_response(
+            error,
+            root.response_key,
+            &root.field.ty,
+            root.location,
+            context,
+        ),
+        Err(internal) => Response {
+            data: Some(Value::Null),
+            errors: vec![internal],
+            extensions: take_extensions(context),
+        },
+    }
+}
+
 /// Complete one event of a subscription.
 ///
 /// October 2021 6.2.3.2: each source event is the operation's **root value**. The subscription
@@ -550,7 +686,9 @@ pub(crate) async fn run_operation<'doc>(
 /// source instead of borrowing it. Validation, variable coercion, complexity analysis and the
 /// single-root-field check all happened during setup and are not repeated. The root field is
 /// authorized again immediately before each event's resolve because permission may have changed
-/// since setup. Re-parsing per event is a known cost for high-frequency subscriptions.
+/// since setup; `run_operation` is then told to skip its own root check so the authorizer is
+/// consulted exactly once per event. Re-parsing per event is a known cost for high-frequency
+/// subscriptions.
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(
@@ -564,27 +702,80 @@ pub(crate) async fn execute_subscription_event(
     context: &ExecutionContext,
     query: &str,
     operation_name: Option<&str>,
-    event: Value,
+    event: Result<Value, GraphQLError>,
     deadline: Option<Instant>,
-) -> Response {
+) -> EventOutcome {
     let document = match parse_query(query) {
         Ok(document) => document,
-        Err(error) => return Response::error(error),
+        Err(error) => {
+            return EventOutcome {
+                response: Response::error(error),
+                close: false,
+            };
+        }
     };
     let operation = match select_operation(&document, operation_name) {
         Ok(operation) => operation,
-        Err(error) => return Response::error(error),
+        Err(error) => {
+            return EventOutcome {
+                response: Response::error(error),
+                close: false,
+            };
+        }
     };
     let Some(root_type) = context.schema.subscription_type() else {
-        return Response::error(GraphQLError::new(
-            "Schema is not configured for subscriptions.",
-        ));
+        return EventOutcome {
+            response: Response::error(GraphQLError::new(
+                "Schema is not configured for subscriptions.",
+            )),
+            close: false,
+        };
     };
     let fragments = Fragments::new(&document);
-    run_operation(
-        context, fragments, None, root_type, operation, event, deadline, true, false,
+    let null = Value::Null;
+    let root_value = match &event {
+        Ok(value) => value,
+        Err(_) => &null,
+    };
+    if let Err(error) = authorize_subscription_root(
+        context,
+        fragments.clone(),
+        None,
+        root_type,
+        operation,
+        root_value,
     )
     .await
+    {
+        // A denial is located with its response path; a structural failure stays the internal
+        // error, which carries no path. Only a real denial may close the stream.
+        let close = error.path().is_some()
+            && context
+                .authorizer
+                .as_ref()
+                .is_some_and(|authorizer| authorizer.close_subscription_on_denial());
+        return EventOutcome {
+            response: subscription_root_error_response(
+                error, context, fragments, None, root_type, operation,
+            ),
+            close,
+        };
+    }
+    match event {
+        Ok(value) => EventOutcome {
+            response: run_operation(
+                context, fragments, None, root_type, operation, value, deadline, true, true,
+            )
+            .await,
+            close: false,
+        },
+        Err(error) => EventOutcome {
+            response: subscription_root_error_response(
+                error, context, fragments, None, root_type, operation,
+            ),
+            close: false,
+        },
+    }
 }
 
 struct Executor<'doc> {

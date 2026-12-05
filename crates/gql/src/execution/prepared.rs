@@ -18,10 +18,11 @@ use crate::{
 };
 
 use super::{
-    coerce, executor,
+    ExecutionContext, ExecutionOptions, coerce, executor,
     plan::{self, PreparedPlan},
-    subscription::{subscribe_document, EventHandler, SetupPhase, SubscriptionSetupError},
-    ExecutionContext, ExecutionOptions,
+    subscription::{
+        EventHandler, EventOutcome, SetupPhase, SubscriptionSetupError, subscribe_document,
+    },
 };
 
 /// A parsed document plus the index of the operation selected when it was prepared.
@@ -101,35 +102,95 @@ pub(crate) async fn execute<'a>(
 }
 
 /// Execute one subscription event against the prepared document.
+///
+/// The root field is re-authorized for every event, including a source-stream error, exactly as on
+/// the normal path. `run_operation` then skips its own root check so the authorizer is consulted
+/// exactly once for the event.
 pub(crate) async fn execute_event<'a>(
     context: &'a ExecutionContext,
     prepared: &'a PreparedDocument<'a>,
-    event: Value,
+    event: Result<Value, GraphQLError>,
     deadline: Option<Instant>,
-) -> Response {
+) -> EventOutcome {
     let Some(operation) = prepared.operation() else {
-        return Response::error(GraphQLError::new(
-            "Internal error: the prepared query has no selected operation.",
-        ));
+        return EventOutcome {
+            response: Response::error(GraphQLError::new(
+                "Internal error: the prepared query has no selected operation.",
+            )),
+            close: false,
+        };
     };
     let Some(root_type) = context.schema.subscription_type() else {
-        return Response::error(GraphQLError::new(
-            "Schema is not configured for subscriptions.",
-        ));
+        return EventOutcome {
+            response: Response::error(GraphQLError::new(
+                "Schema is not configured for subscriptions.",
+            )),
+            close: false,
+        };
     };
     let fragments = Fragments::prepared(&prepared.document, &prepared.fragment_index);
-    executor::run_operation(
+    let null = Value::Null;
+    let root_value = match &event {
+        Ok(value) => value,
+        Err(_) => &null,
+    };
+    if let Err(error) = executor::authorize_subscription_root(
         context,
-        fragments,
+        fragments.clone(),
         Some(&prepared.plan),
         root_type,
         operation,
-        event,
-        deadline,
-        true,
-        false,
+        root_value,
     )
     .await
+    {
+        // A denial is located with its response path; a structural failure stays the internal
+        // error, which carries no path. Only a real denial may close the stream.
+        let close = error.path().is_some()
+            && context
+                .authorizer
+                .as_ref()
+                .is_some_and(|authorizer| authorizer.close_subscription_on_denial());
+        return EventOutcome {
+            response: executor::subscription_root_error_response(
+                error,
+                context,
+                fragments,
+                Some(&prepared.plan),
+                root_type,
+                operation,
+            ),
+            close,
+        };
+    }
+    match event {
+        Ok(value) => EventOutcome {
+            response: executor::run_operation(
+                context,
+                fragments,
+                Some(&prepared.plan),
+                root_type,
+                operation,
+                value,
+                deadline,
+                true,
+                true,
+            )
+            .await,
+            close: false,
+        },
+        Err(error) => EventOutcome {
+            response: executor::subscription_root_error_response(
+                error,
+                context,
+                fragments,
+                Some(&prepared.plan),
+                root_type,
+                operation,
+            ),
+            close: false,
+        },
+    }
 }
 
 /// An error produced while preparing a document.

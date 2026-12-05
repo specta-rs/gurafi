@@ -8,7 +8,11 @@
 
 use std::{fmt, sync::Arc, time::Duration, time::Instant};
 
-use futures::{future::BoxFuture, stream::BoxStream, FutureExt, StreamExt};
+use futures::{
+    future::BoxFuture,
+    stream::{self, BoxStream},
+    FutureExt, StreamExt,
+};
 
 use crate::{
     ast,
@@ -79,13 +83,31 @@ impl From<SubscriptionSetupError> for Response {
     }
 }
 
+/// The response to one source event and whether it ends the subscription.
+///
+/// `close` is set only when the event was denied by the authorizer and the authorizer requested
+/// that a later denial end the stream. A source-stream error that is authorized, a timeout and an
+/// ordinary resolver failure all leave it `false`.
+pub(crate) struct EventOutcome {
+    /// The response yielded for this event.
+    pub response: Response,
+    /// Whether the source stream must be dropped after this response.
+    pub close: bool,
+}
+
 /// Executes one source event for an already prepared subscription.
 ///
 /// `SubscriptionResponse` is `'static`, so the closure has to own everything it needs. Normal
 /// execution re-parses the query for each event; a prepared subscription supplies a closure that
 /// reuses the document it already parsed and validated.
-pub(crate) type EventHandler =
-    Arc<dyn Fn(Arc<ExecutionContext>, Value) -> BoxFuture<'static, Response> + Send + Sync>;
+///
+/// The source result is passed through unchanged, including a source-stream error, so the handler
+/// can re-authorize the root field before shaping either an event or the source error.
+pub(crate) type EventHandler = Arc<
+    dyn Fn(Arc<ExecutionContext>, Result<Value, GraphQLError>) -> BoxFuture<'static, EventOutcome>
+        + Send
+        + Sync,
+>;
 
 /// Start a subscription.
 pub(crate) async fn subscribe(
@@ -133,22 +155,24 @@ pub(crate) async fn subscribe(
         move |_context, timeout| {
             let query = Arc::clone(&query);
             let operation_name = operation_name.clone();
-            Arc::new(move |context: Arc<ExecutionContext>, event: Value| {
-                let query = Arc::clone(&query);
-                let operation_name = operation_name.clone();
-                let deadline = timeout.map(|timeout| Instant::now() + timeout);
-                async move {
-                    executor::execute_subscription_event(
-                        &context,
-                        &query,
-                        operation_name.as_deref(),
-                        event,
-                        deadline,
-                    )
-                    .await
-                }
-                .boxed()
-            })
+            Arc::new(
+                move |context: Arc<ExecutionContext>, event: Result<Value, GraphQLError>| {
+                    let query = Arc::clone(&query);
+                    let operation_name = operation_name.clone();
+                    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+                    async move {
+                        executor::execute_subscription_event(
+                            &context,
+                            &query,
+                            operation_name.as_deref(),
+                            event,
+                            deadline,
+                        )
+                        .await
+                    }
+                    .boxed()
+                },
+            )
         },
     )
     .await
@@ -412,40 +436,54 @@ where
     let timeout = options.timeout;
     let handler = make_event_handler(Arc::clone(&context), timeout);
 
-    let stream = source
-        .then(move |event| {
-            let handler = Arc::clone(&handler);
-            let context = Arc::clone(&context);
-            let field_ty = field_ty.clone();
-            let response_key = response_key.clone();
-            async move {
-                match event {
-                    Ok(value) => {
-                        match execute_event_with_timeout(
-                            handler,
-                            Arc::clone(&context),
-                            value,
-                            timeout,
-                        )
+    // Unfold owns the source stream as part of its state. Ending the stream sets the next state
+    // to `None`, which drops the source (and anything it holds) before the final response is
+    // returned to the caller. `take_while` or `scan` would keep the exhausted source alive
+    // inside the adapter after the close.
+    let stream = stream::unfold(Some(source), move |source| {
+        let handler = Arc::clone(&handler);
+        let context = Arc::clone(&context);
+        let field_ty = field_ty.clone();
+        let response_key = response_key.clone();
+        async move {
+            let mut source = source?;
+            let event = source.next().await?;
+            let outcome = match event {
+                // Preserve the historical no-authorizer behavior: a source error is shaped as-is
+                // without re-parsing the document or calling into the executor.
+                Err(error) if context.authorizer.is_none() => EventOutcome {
+                    response: event_error_response(
+                        error,
+                        &response_key,
+                        &field_ty,
+                        location,
+                        &context,
+                    ),
+                    close: false,
+                },
+                event => {
+                    match execute_event_with_timeout(handler, Arc::clone(&context), event, timeout)
                         .await
-                        {
-                            Ok(response) => response,
-                            Err(error) => event_error_response(
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => EventOutcome {
+                            response: event_error_response(
                                 error,
                                 &response_key,
                                 &field_ty,
                                 location,
                                 &context,
                             ),
-                        }
-                    }
-                    Err(error) => {
-                        event_error_response(error, &response_key, &field_ty, location, &context)
+                            close: false,
+                        },
                     }
                 }
-            }
-        })
-        .boxed();
+            };
+            let next = if outcome.close { None } else { Some(source) };
+            Some((outcome.response, next))
+        }
+    })
+    .boxed();
 
     Ok(SubscriptionResponse { stream })
 }
@@ -458,9 +496,9 @@ where
 async fn execute_event_with_timeout(
     handler: EventHandler,
     context: Arc<ExecutionContext>,
-    event: Value,
+    event: Result<Value, GraphQLError>,
     timeout: Option<Duration>,
-) -> Result<Response, GraphQLError> {
+) -> Result<EventOutcome, GraphQLError> {
     let future = handler(context, event);
     #[cfg(feature = "tokio")]
     if let Some(timeout) = timeout.filter(|_| tokio::runtime::Handle::try_current().is_ok()) {
@@ -476,7 +514,7 @@ async fn execute_event_with_timeout(
 }
 
 /// Shape a failed source event according to the root field's nullability.
-fn event_error_response(
+pub(crate) fn event_error_response(
     error: GraphQLError,
     response_key: &str,
     field_ty: &TypeRef,
