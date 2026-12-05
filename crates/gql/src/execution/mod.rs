@@ -17,24 +17,24 @@ mod selection;
 pub(crate) mod subscription;
 
 pub(crate) use prepared::{
-    BuildPreparedError, PreparedDocument, build as build_prepared, execute as execute_prepared,
-    execute_event as execute_prepared_event, root_type as prepared_root_type,
-    subscribe as subscribe_prepared,
+    build as build_prepared, execute as execute_prepared, execute_event as execute_prepared_event,
+    root_type as prepared_root_type, subscribe as subscribe_prepared, BuildPreparedError,
+    PreparedDocument,
 };
 
 use std::{any::Any, fmt, sync::Arc, time::Duration};
 
-use futures::{FutureExt, future::BoxFuture, stream::BoxStream};
+use futures::{future::BoxFuture, stream::BoxStream, FutureExt};
 
 use crate::{
-    Object, Value,
     error::{GraphQLError, PathSegment, Response},
     schema::Schema,
     types::{ResolveInfo, TypeRef},
+    Object, Value,
 };
 
-pub use coerce::{CoercedVariables, coerce_argument_values, coerce_variable_values};
-pub use subscription::SubscriptionResponse;
+pub use coerce::{coerce_argument_values, coerce_variable_values, CoercedVariables};
+pub use subscription::{SetupPhase, SubscriptionResponse, SubscriptionSetupError};
 
 /// Limits and hooks applied to one execution.
 pub struct ExecutionOptions {
@@ -438,10 +438,33 @@ pub async fn execute(
 /// then yields one response per source event. Errors during setup are returned as a response
 /// instead of a stream.
 ///
+/// Use [`subscribe_with_phase`] to learn which setup stage failed.
+///
 /// # Errors
 ///
 /// Returns a fully formed error response when the request is invalid or the subscription could
 /// not be started.
+pub async fn subscribe(
+    schema: &Schema,
+    request: Request<'_>,
+    options: &ExecutionOptions,
+) -> Result<SubscriptionResponse, Response> {
+    subscribe_with_phase(schema, request, options)
+        .await
+        .map_err(Response::from)
+}
+
+/// Execute a GraphQL subscription, reporting the stage that failed during setup.
+///
+/// Parsing, validation and subscription-field selection happen immediately. The returned stream
+/// then yields one response per source event. Setup failures carry the [`SetupPhase`] that
+/// produced them, so a server can choose a status code and formatter policy without inspecting
+/// response paths.
+///
+/// # Errors
+///
+/// Returns [`SubscriptionSetupError`] when the request is invalid or the subscription could not
+/// be started.
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(
@@ -457,11 +480,11 @@ pub async fn execute(
         )
     )
 )]
-pub async fn subscribe(
+pub async fn subscribe_with_phase(
     schema: &Schema,
     request: Request<'_>,
     options: &ExecutionOptions,
-) -> Result<SubscriptionResponse, Response> {
+) -> Result<SubscriptionResponse, SubscriptionSetupError> {
     subscription::subscribe(schema, request, options).await
 }
 

@@ -5,11 +5,10 @@
 //! targets one specification rule.
 
 use gql::{
-    DirectiveDefinition, EnumType, Field, GraphQLError, InputObjectType, InputValue, InterfaceType,
-    Location, ObjectType, ScalarType, Schema, TypeRef, UnionType, ValidationOptions,
     ast::{DirectiveLocation, Field as AstField, Selection, SelectionSet},
     parser::parse_query,
-    validate,
+    validate, DirectiveDefinition, EnumType, Field, GraphQLError, InputObjectType, InputValue,
+    InterfaceType, Location, ObjectType, ScalarType, Schema, TypeRef, UnionType, ValidationOptions,
 };
 
 fn schema() -> Schema {
@@ -816,6 +815,40 @@ fn variables_in_default_values_are_rejected() {
         "{:?}",
         messages(&errors)
     );
+}
+
+fn query_only_schema() -> Schema {
+    let query = ObjectType::new("Query").field(Field::new("hello", TypeRef::string()));
+    Schema::builder()
+        .object(query)
+        .query("Query")
+        .build()
+        .expect("test schema is valid")
+}
+
+#[test]
+fn operation_requires_its_root_type() {
+    let cases = [
+        (
+            "subscription { x }",
+            "Schema is not configured for subscriptions.",
+        ),
+        ("mutation { x }", "Schema is not configured for mutations."),
+    ];
+    for (query, message) in cases {
+        let schema = query_only_schema();
+        let document = parse_query(query).expect("test query parses");
+        let errors = validate(
+            &schema,
+            &document,
+            &ValidationOptions {
+                introspection: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(messages(&errors), vec![message.to_owned()], "{query}");
+        assert_eq!(errors[0].locations().len(), 1, "{query}");
+    }
 }
 
 #[test]

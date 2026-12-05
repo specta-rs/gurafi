@@ -6,14 +6,14 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use ::http::{Method, StatusCode, header};
+use ::http::{header, Method, StatusCode};
 use gql::{
     AuthorizationContext, Authorizer, Field, GraphQLError, InputValue, ObjectType, Schema, TypeRef,
     Value,
 };
 use suku::{
-    ErrorKind, GraphQLRequest, HttpConfig, HttpResult, PreparedOperation, PreparedQueries, Server,
-    http::handle, mask_internal,
+    http::handle, mask_internal, ErrorKind, GraphQLRequest, HttpConfig, HttpResult,
+    PreparedOperation, PreparedQueries, Server,
 };
 
 const INTERNAL_DETAIL: &str = "backend=dummy-db.internal secret=DUMMY_SECRET";
@@ -220,12 +220,75 @@ async fn missing_subscribe_resolver_is_masked_as_a_server_error() {
 }
 
 #[tokio::test]
-async fn missing_subscription_root_is_masked_as_a_server_error() {
+async fn missing_subscription_root_is_a_request_error() {
     let kinds = Arc::new(Mutex::new(Vec::new()));
     let server = recording_server(Server::new(query_only_schema()), Arc::clone(&kinds));
 
+    let response = post(&server, &GraphQLRequest::new(SUBSCRIPTION)).await;
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let json: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON body");
+    assert_eq!(
+        json["errors"][0]["message"],
+        "Schema is not configured for subscriptions."
+    );
+    assert_eq!(*kinds.lock().expect("lock"), vec![ErrorKind::Request]);
+}
+
+#[tokio::test]
+async fn pathless_authorizer_error_is_still_masked() {
+    struct PathlessDeny;
+
+    impl Authorizer for PathlessDeny {
+        fn authorize(&self, context: &AuthorizationContext<'_>) -> Result<(), GraphQLError> {
+            if context.field_name == "secretSource" {
+                Err(GraphQLError::new(INTERNAL_DETAIL))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let server = recording_server(
+        Server::new(schema()).authorizer(PathlessDeny),
+        Arc::clone(&kinds),
+    );
+
     assert_masked_setup_failure(post(&server, &GraphQLRequest::new(SUBSCRIPTION)).await);
     assert_eq!(*kinds.lock().expect("lock"), vec![ErrorKind::Execution]);
+}
+
+#[tokio::test]
+async fn prepared_argument_coercion_failure_remains_a_request_error() {
+    let schema = schema();
+    let prepared = PreparedQueries::from_operations(
+        &schema,
+        [PreparedOperation::new(
+            "secret",
+            "subscription S($limit: Int!) { secretSource(limit: $limit) }",
+        )],
+    )
+    .expect("prepared queries");
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let server = recording_server(
+        Server::new(schema).prepared_queries(prepared),
+        Arc::clone(&kinds),
+    );
+    let mut request = GraphQLRequest::persisted("secret");
+    request = request.variables(
+        serde_json::json!({ "limit": null })
+            .as_object()
+            .expect("variables object")
+            .clone(),
+    );
+
+    let response = post(&server, &request).await;
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let json: serde_json::Value = serde_json::from_slice(&response.body).expect("JSON body");
+    let message = json["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(!message.is_empty());
+    assert_ne!(message, suku::INTERNAL_ERROR_MESSAGE);
+    assert_eq!(*kinds.lock().expect("lock"), vec![ErrorKind::Request]);
 }
 
 #[tokio::test]
@@ -287,5 +350,105 @@ async fn request_diagnostics_remain_visible_with_request_statuses() {
                 .all(|kind| *kind == ErrorKind::Request),
             "query: {query}"
         );
+    }
+}
+
+#[cfg(feature = "ws")]
+mod websocket {
+    use std::time::Duration;
+
+    use futures::stream;
+    use serde_json::json;
+    use suku::{
+        ws::{self, WsConfig, WsInput, WsOutput},
+        Context,
+    };
+    use tokio::{sync::mpsc, task::JoinHandle};
+
+    use super::{recording_server, schema, Arc, ErrorKind, Mutex, Server, INTERNAL_DETAIL};
+
+    struct Connection {
+        input: mpsc::UnboundedSender<WsInput>,
+        output: mpsc::Receiver<WsOutput>,
+        task: JoinHandle<()>,
+    }
+
+    impl Connection {
+        async fn start(server: Server) -> Self {
+            let (input, mut receiver) = mpsc::unbounded_channel();
+            let incoming = stream::poll_fn(move |cx| receiver.poll_recv(cx));
+            let (outgoing, output) = mpsc::channel(64);
+            let task = tokio::spawn(ws::serve(
+                server,
+                WsConfig::default(),
+                Context::empty(),
+                incoming,
+                outgoing,
+            ));
+            let mut connection = Self {
+                input,
+                output,
+                task,
+            };
+            connection.send(json!({"type": "connection_init"}));
+            assert_eq!(connection.next_json().await["type"], "connection_ack");
+            connection
+        }
+
+        fn send(&self, message: serde_json::Value) {
+            self.input
+                .send(WsInput::Text(message.to_string()))
+                .expect("send message");
+        }
+
+        async fn next_text(&mut self) -> String {
+            let output = tokio::time::timeout(Duration::from_secs(2), self.output.recv())
+                .await
+                .expect("timed out waiting for WebSocket output")
+                .expect("WebSocket output channel closed");
+            match output {
+                WsOutput::Text(text) => text,
+                WsOutput::Close { code, reason } => {
+                    panic!("unexpected close {code}: {reason}")
+                }
+            }
+        }
+
+        async fn next_json(&mut self) -> serde_json::Value {
+            serde_json::from_str(&self.next_text().await).expect("protocol JSON")
+        }
+    }
+
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_source_setup_error_is_masked() {
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let server = recording_server(Server::new(schema()), Arc::clone(&kinds));
+        let mut connection = Connection::start(server).await;
+        connection.send(json!({
+            "id": "setup",
+            "type": "subscribe",
+            "payload": {"query": "subscription { secretSource(limit: 1) }"}
+        }));
+
+        let raw = connection.next_text().await;
+        assert!(
+            !raw.contains(INTERNAL_DETAIL),
+            "internal detail leaked: {raw}"
+        );
+        let message: serde_json::Value = serde_json::from_str(&raw).expect("protocol JSON");
+        assert_eq!(message["id"], "setup");
+        assert_eq!(message["type"], "error");
+        assert_eq!(message["payload"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            message["payload"][0]["message"],
+            suku::INTERNAL_ERROR_MESSAGE
+        );
+        assert_eq!(*kinds.lock().expect("lock"), vec![ErrorKind::Execution]);
     }
 }

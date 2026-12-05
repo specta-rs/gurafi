@@ -8,21 +8,22 @@
 
 use std::{fmt, sync::Arc, time::Duration, time::Instant};
 
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use futures::{future::BoxFuture, stream::BoxStream, FutureExt, StreamExt};
 
 use crate::{
-    Object, Value, ast,
+    ast,
     complexity::{self, ComplexityOptions},
     error::{GraphQLError, Location, PathSegment, Response},
     parser::parse_query,
     schema::Schema,
     types::{ResolveInfo, ResolverContext, TypeRef},
     validation::{self, ValidationOptions},
+    Object, Value,
 };
 
 use super::{
-    AuthorizationContext, ExecutionContext, ExecutionOptions, Request, coerce, collect, executor,
-    panic, prepared::PreparedExecution,
+    coerce, collect, executor, panic, prepared::PreparedExecution, AuthorizationContext,
+    ExecutionContext, ExecutionOptions, Request,
 };
 
 /// A subscription's event stream.
@@ -39,6 +40,45 @@ impl fmt::Debug for SubscriptionResponse {
     }
 }
 
+/// The stage of subscription setup that failed.
+///
+/// Setup parses and validates the document before running the root field's `subscribe` resolver.
+/// A failure is classified by the stage that produced it, so callers can choose a status code
+/// and formatter policy without inspecting the response's errors and paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetupPhase {
+    /// The document could not be parsed.
+    Parse,
+    /// The request was understood but is invalid: validation, operation selection, variable
+    /// coercion, request limits, field collection, or a schema that cannot serve the operation.
+    Request,
+    /// Setup reached execution: authorization, the `subscribe` resolver, or an internal invariant.
+    Execution,
+}
+
+/// A subscription setup failure paired with the phase that produced it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct SubscriptionSetupError {
+    /// The stage of setup that failed.
+    pub phase: SetupPhase,
+    /// The error response to return to the client.
+    pub response: Response,
+}
+
+impl SubscriptionSetupError {
+    pub(crate) fn new(phase: SetupPhase, response: Response) -> Self {
+        Self { phase, response }
+    }
+}
+
+impl From<SubscriptionSetupError> for Response {
+    fn from(error: SubscriptionSetupError) -> Self {
+        error.response
+    }
+}
+
 /// Executes one source event for an already prepared subscription.
 ///
 /// `SubscriptionResponse` is `'static`, so the closure has to own everything it needs. Normal
@@ -52,8 +92,9 @@ pub(crate) async fn subscribe(
     schema: &Schema,
     request: Request<'_>,
     options: &ExecutionOptions,
-) -> Result<SubscriptionResponse, Response> {
-    let document = parse_query(request.query).map_err(Response::error)?;
+) -> Result<SubscriptionResponse, SubscriptionSetupError> {
+    let document = parse_query(request.query)
+        .map_err(|error| SubscriptionSetupError::new(SetupPhase::Parse, Response::error(error)))?;
 
     let validation_errors = validation::validate(
         schema,
@@ -65,15 +106,20 @@ pub(crate) async fn subscribe(
         },
     );
     if !validation_errors.is_empty() {
-        return Err(Response {
-            data: None,
-            errors: validation_errors,
-            extensions: None,
-        });
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response {
+                data: None,
+                errors: validation_errors,
+                extensions: None,
+            },
+        ));
     }
 
     let operation =
-        executor::select_operation(&document, request.operation_name).map_err(Response::error)?;
+        executor::select_operation(&document, request.operation_name).map_err(|error| {
+            SubscriptionSetupError::new(SetupPhase::Request, Response::error(error))
+        })?;
 
     let query: Arc<str> = Arc::from(request.query);
     let operation_name: Option<Arc<str>> = operation.name.map(Arc::from);
@@ -135,32 +181,32 @@ pub(crate) async fn subscribe_document<F>(
     options: &ExecutionOptions,
     prepared: Option<PreparedExecution<'_>>,
     make_event_handler: F,
-) -> Result<SubscriptionResponse, Response>
+) -> Result<SubscriptionResponse, SubscriptionSetupError>
 where
     F: FnOnce(Arc<ExecutionContext>, Option<Duration>) -> EventHandler,
 {
     if operation.kind != crate::ast::OperationKind::Subscription {
-        return Err(Response::error(GraphQLError::new(
-            "The selected operation is not a subscription; use execute for queries and mutations.",
-        )));
-    }
-
-    if schema.subscription_type().is_none() {
-        let mut error = GraphQLError::new("Schema is not configured for subscriptions.");
-        if let Some(response_key) = subscription_root_response_key(document, operation) {
-            error = locate(error, response_key.as_ref(), operation.location);
-        }
-        return Err(Response::error(error));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(GraphQLError::new(
+                "The selected operation is not a subscription; use execute for queries and mutations.",
+            )),
+        ));
     }
 
     let variables = match prepared.as_ref().and_then(|prepared| prepared.variables) {
         Some(compiled) => compiled.coerce(schema, request_variables),
         None => coerce::coerce_variable_values(schema, operation, request_variables),
     }
-    .map_err(|errors| Response {
-        data: None,
-        errors,
-        extensions: None,
+    .map_err(|errors| {
+        SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response {
+                data: None,
+                errors,
+                extensions: None,
+            },
+        )
     })?;
 
     // A prepared document's bound can prove the request limits, so setup only runs the exact
@@ -185,13 +231,18 @@ where
                 max_breadth: options.max_breadth,
             },
         )
-        .map_err(Response::error)?;
+        .map_err(|error| {
+            SubscriptionSetupError::new(SetupPhase::Request, Response::error(error))
+        })?;
     }
 
     let Some(subscription_type) = schema.subscription_type() else {
-        return Err(Response::error(GraphQLError::new(
-            "Schema is not configured for subscriptions.",
-        )));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(GraphQLError::new(
+                "Schema is not configured for subscriptions.",
+            )),
+        ));
     };
     let subscription_type = subscription_type.clone();
 
@@ -227,58 +278,80 @@ where
         &selections,
         plan,
     )
-    .map_err(Response::error)?;
+    .map_err(|error| SubscriptionSetupError::new(SetupPhase::Request, Response::error(error)))?;
 
     if collected.is_empty() {
-        return Err(Response::error(GraphQLError::new(
-            "A subscription selected no root fields; it must select exactly one.",
-        )));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(GraphQLError::new(
+                "A subscription selected no root fields; it must select exactly one.",
+            )),
+        ));
     }
     if collected.len() != 1 {
-        return Err(Response::error(GraphQLError::new(
-            "A subscription must select exactly one root field.",
-        )));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(GraphQLError::new(
+                "A subscription must select exactly one root field.",
+            )),
+        ));
     }
     let Some(group) = collected.view(0, &context.variables, &subscription_type) else {
-        return Err(Response::error(GraphQLError::new(
-            "A subscription selected no root fields; it must select exactly one.",
-        )));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(GraphQLError::new(
+                "A subscription selected no root fields; it must select exactly one.",
+            )),
+        ));
     };
     let response_key = group.response_key;
     let Some(node) = group.nodes.first() else {
-        return Err(Response::error(GraphQLError::new(
-            "A subscription root field has no field node.",
-        )));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Execution,
+            Response::error(GraphQLError::new(
+                "A subscription root field has no field node.",
+            )),
+        ));
     };
     if node.name.starts_with("__") {
-        return Err(Response::error(GraphQLError::new(format!(
-            "Subscription root field \"{}\" must not be an introspection field.",
-            node.name
-        ))));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(GraphQLError::new(format!(
+                "Subscription root field \"{}\" must not be an introspection field.",
+                node.name
+            ))),
+        ));
     }
 
     let Some(field) = subscription_type.get_field(node.name) else {
-        return Err(Response::error(
-            GraphQLError::new(format!(
-                "Cannot query field \"{}\" on type \"{}\".",
-                node.name, subscription_type.name
-            ))
-            .at(node.location),
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            Response::error(
+                GraphQLError::new(format!(
+                    "Cannot query field \"{}\" on type \"{}\".",
+                    node.name, subscription_type.name
+                ))
+                .at(node.location),
+            ),
         ));
     };
     let Some(subscribe) = field.subscribe.clone() else {
-        return Err(Response::error(locate(
-            GraphQLError::new(format!(
-                "Subscription field \"{}.{}\" does not define a subscribe resolver.",
-                subscription_type.name, field.name
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Execution,
+            Response::error(locate(
+                GraphQLError::new(format!(
+                    "Subscription field \"{}.{}\" does not define a subscribe resolver.",
+                    subscription_type.name, field.name
+                )),
+                response_key,
+                node.location,
             )),
-            response_key,
-            node.location,
-        )));
+        ));
     };
 
-    let args = coerce::coerce_argument_values(schema, field, node, &context.variables)
-        .map_err(Response::error)?;
+    let args = coerce::coerce_argument_values(schema, field, node, &context.variables).map_err(
+        |error| SubscriptionSetupError::new(SetupPhase::Request, Response::error(error)),
+    )?;
 
     let path = vec![PathSegment::field(response_key)];
     let field_nodes = group.nodes.field_node_refs();
@@ -306,7 +379,10 @@ where
             info: &info,
         };
         if let Err(error) = authorizer.authorize_async(&authorization).await {
-            return Err(Response::error(locate(error, response_key, node.location)));
+            return Err(SubscriptionSetupError::new(
+                SetupPhase::Execution,
+                Response::error(locate(error, response_key, node.location)),
+            ));
         }
     }
 
@@ -320,7 +396,12 @@ where
         },
     )
     .await
-    .map_err(|error| Response::error(locate(error, response_key, node.location)))?;
+    .map_err(|error| {
+        SubscriptionSetupError::new(
+            SetupPhase::Execution,
+            Response::error(locate(error, response_key, node.location)),
+        )
+    })?;
 
     let field_ty = field.ty.clone();
     let location = node.location;
@@ -417,49 +498,6 @@ fn event_error_response(
         errors: vec![error],
         extensions: super::executor::take_extensions(context),
     }
-}
-
-/// Find the selected root field's response key for schema-side setup errors.
-///
-/// Validation has already established that a subscription selects one root field. Following
-/// fragment spreads here keeps the error path correct when that field is inside a fragment.
-fn subscription_root_response_key<'source>(
-    document: &ast::Document<'source>,
-    operation: &ast::OperationDefinition<'source>,
-) -> Option<Arc<str>> {
-    fn visit<'source>(
-        selection: &ast::Selection<'source>,
-        document: &ast::Document<'source>,
-        depth: usize,
-    ) -> Option<Arc<str>> {
-        if depth > 128 {
-            return None;
-        }
-        match selection {
-            ast::Selection::Field(field) => Some(Arc::from(field.response_key())),
-            ast::Selection::FragmentSpread(spread) => {
-                let fragment = document
-                    .fragments()
-                    .find(|fragment| fragment.name == spread.name)?;
-                fragment
-                    .selection_set
-                    .items
-                    .iter()
-                    .find_map(|selection| visit(selection, document, depth + 1))
-            }
-            ast::Selection::InlineFragment(fragment) => fragment
-                .selection_set
-                .items
-                .iter()
-                .find_map(|selection| visit(selection, document, depth + 1)),
-        }
-    }
-
-    operation
-        .selection_set
-        .items
-        .iter()
-        .find_map(|selection| visit(selection, document, 0))
 }
 
 fn locate(mut error: GraphQLError, response_key: &str, location: Location) -> GraphQLError {

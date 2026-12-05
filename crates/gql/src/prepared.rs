@@ -46,12 +46,15 @@ use rustc_hash::FxHashMap;
 use self_cell::self_cell;
 
 use crate::{
-    Object,
     ast::OperationKind,
     error::{GraphQLError, Response},
-    execution::{self, ExecutionContext, ExecutionOptions, PreparedDocument, SubscriptionResponse},
+    execution::{
+        self, ExecutionContext, ExecutionOptions, PreparedDocument, SubscriptionResponse,
+        SubscriptionSetupError,
+    },
     schema::Schema,
     types::ObjectType,
+    Object,
 };
 
 self_cell!(
@@ -298,6 +301,27 @@ impl PreparedQuery {
     /// # Errors
     ///
     /// Returns a fully formed error response when the prepared operation is not a subscription or
+    /// the source stream could not be created. Use [`PreparedQuery::subscribe_with_phase`] to
+    /// learn which setup stage failed.
+    pub async fn subscribe(
+        &self,
+        variables: Option<&Object>,
+        options: &ExecutionOptions,
+    ) -> Result<SubscriptionResponse, Response> {
+        self.subscribe_with_phase(variables, options)
+            .await
+            .map_err(Response::from)
+    }
+
+    /// Start a prepared subscription and report the stage that failed during setup.
+    ///
+    /// Setup reuses the parsed, validated document, and each source event reuses it too, so a
+    /// prepared subscription does not re-parse per event the way normal subscriptions do. See
+    /// [`crate::subscribe_with_phase`] for the phase classification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubscriptionSetupError`] when the prepared operation is not a subscription or
     /// the source stream could not be created.
     #[allow(clippy::result_large_err)]
     #[cfg_attr(
@@ -312,11 +336,11 @@ impl PreparedQuery {
             )
         )
     )]
-    pub async fn subscribe(
+    pub async fn subscribe_with_phase(
         &self,
         variables: Option<&Object>,
         options: &ExecutionOptions,
-    ) -> Result<SubscriptionResponse, Response> {
+    ) -> Result<SubscriptionResponse, SubscriptionSetupError> {
         let inner = Arc::clone(&self.inner);
         let prepared = self.inner.cell.borrow_dependent();
         execution::subscribe_prepared(

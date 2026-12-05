@@ -2,14 +2,14 @@
 
 use std::{sync::Arc, thread};
 
-use futures::StreamExt;
 use futures::executor::block_on;
+use futures::StreamExt;
 use gql::{
-    AuthorizationContext, Authorizer, ExecutionOptions, Field, InputValue, Object, ObjectType,
-    Request, Response, Schema, TypeRef, Value,
     prepared::{
         PreparedQuery, PreparedQueryError, PreparedQueryRegistry, PreparedQueryRegistryError,
     },
+    AuthorizationContext, Authorizer, ExecutionOptions, Field, InputValue, Object, ObjectType,
+    Request, Response, Schema, TypeRef, Value,
 };
 
 fn value(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
@@ -235,14 +235,12 @@ fn prepared_selects_named_operation() {
     assert_eq!(prepared.kind(), gql::ast::OperationKind::Query);
     let response = block_on(prepared.execute(None, &options()));
     assert!(response.errors.is_empty(), "{:?}", response.errors);
-    assert!(
-        response
-            .data
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .contains_key("numbers")
-    );
+    assert!(response
+        .data
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .contains_key("numbers"));
 
     let error = PreparedQuery::new(&schema, "x", source, Some("Missing")).expect_err("unknown");
     assert!(
@@ -389,12 +387,10 @@ fn prepared_still_applies_authorization() {
     let prepared = PreparedQuery::new(&schema, "hello", "{ hello }", None).expect("prepared");
     let response = block_on(prepared.execute(None, &ExecutionOptions::default().authorizer(Deny)));
     assert_eq!(response.data, Some(Value::Null));
-    assert!(
-        response
-            .errors
-            .iter()
-            .any(|error| error.message().contains("denied"))
-    );
+    assert!(response
+        .errors
+        .iter()
+        .any(|error| error.message().contains("denied")));
 }
 
 #[test]
@@ -424,21 +420,17 @@ fn prepared_execute_rejects_subscriptions_and_vice_versa() {
     let prepared = PreparedQuery::new(&schema, "countdown", "subscription { countdown }", None)
         .expect("prepared");
     let response = block_on(prepared.execute(None, &options()));
-    assert!(
-        response
-            .errors
-            .iter()
-            .any(|error| error.message().contains("subscribe"))
-    );
+    assert!(response
+        .errors
+        .iter()
+        .any(|error| error.message().contains("subscribe")));
 
     let query = PreparedQuery::new(&schema, "hello", "{ hello }", None).expect("prepared");
     let error = block_on(query.subscribe(None, &options())).expect_err("not a subscription");
-    assert!(
-        error
-            .errors
-            .iter()
-            .any(|error| error.message().contains("not a subscription"))
-    );
+    assert!(error
+        .errors
+        .iter()
+        .any(|error| error.message().contains("not a subscription")));
 }
 
 #[test]
@@ -467,7 +459,7 @@ fn prepared_reports_operation_root_errors() {
 
     let error =
         PreparedQuery::new(&schema, "mutation", "mutation { hello }", None).expect_err("no root");
-    assert!(matches!(error, PreparedQueryError::Operation(_)));
+    assert!(matches!(error, PreparedQueryError::Validation(_)));
     assert!(error.to_string().contains("mutation"));
 
     // A parse error is not a GraphQL response; the diagnostic carries the message.

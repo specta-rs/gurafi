@@ -26,9 +26,9 @@ use crate::{
     },
     error::{GraphQLError, Location},
     schema::Schema,
-    types::{Type, names_eq},
+    types::{names_eq, Type},
 };
-use rules::{FieldRules, check_directives};
+use rules::{check_directives, FieldRules};
 use visitor::{type_ref_from_ast, walk};
 
 /// Options for document validation.
@@ -723,6 +723,15 @@ impl<'a> Validator<'a> {
                         variable.location,
                     );
                 }
+            }
+
+            if root_type(self.schema, operation.kind).is_none() {
+                let message = match operation.kind {
+                    OperationKind::Query => "Schema is not configured for queries.",
+                    OperationKind::Mutation => "Schema is not configured for mutations.",
+                    OperationKind::Subscription => "Schema is not configured for subscriptions.",
+                };
+                self.push(message, operation.location);
             }
 
             check_directives(

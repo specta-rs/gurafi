@@ -8,19 +8,20 @@
 use std::{sync::Arc, time::Instant};
 
 use crate::{
-    Value,
     ast::{self, OperationKind},
     complexity::{self, StaticComplexity},
     error::{GraphQLError, Response},
     fragments::{FragmentIndex, Fragments},
     schema::Schema,
     types::ObjectType,
+    Value,
 };
 
 use super::{
-    ExecutionContext, ExecutionOptions, coerce, executor,
+    coerce, executor,
     plan::{self, PreparedPlan},
-    subscription::{EventHandler, subscribe_document},
+    subscription::{subscribe_document, EventHandler, SetupPhase, SubscriptionSetupError},
+    ExecutionContext, ExecutionOptions,
 };
 
 /// A parsed document plus the index of the operation selected when it was prepared.
@@ -373,17 +374,20 @@ pub(crate) async fn subscribe<'a>(
     request_variables: Option<&crate::Object>,
     options: &ExecutionOptions,
     make_event_handler: impl FnOnce(Arc<ExecutionContext>, Option<std::time::Duration>) -> EventHandler,
-) -> Result<crate::SubscriptionResponse, Response> {
+) -> Result<crate::SubscriptionResponse, SubscriptionSetupError> {
     if !options.introspection && !prepared.introspection_errors.is_empty() {
-        return Err(introspection_rejection(
-            &prepared.introspection_errors,
-            options.max_errors,
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Request,
+            introspection_rejection(&prepared.introspection_errors, options.max_errors),
         ));
     }
     let Some(operation) = prepared.operation() else {
-        return Err(Response::error(GraphQLError::new(
-            "Internal error: the prepared query has no selected operation.",
-        )));
+        return Err(SubscriptionSetupError::new(
+            SetupPhase::Execution,
+            Response::error(GraphQLError::new(
+                "Internal error: the prepared query has no selected operation.",
+            )),
+        ));
     };
     let execution = PreparedExecution {
         operation_name,

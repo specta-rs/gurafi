@@ -12,14 +12,15 @@ use std::{any::Any, future::Future, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
 use gql::{
-    Authorizer, ExecutionOptions, GraphQLError, Response, Schema, SubscriptionResponse, Value,
     ast::OperationKind,
     prepared::{PreparedQuery, PreparedQueryRegistry},
+    Authorizer, ExecutionOptions, GraphQLError, Response, Schema, SetupPhase, SubscriptionResponse,
+    SubscriptionSetupError, Value,
 };
 
 use crate::{
-    error::{ErrorContext, ErrorFormatter, ErrorKind, ResponseMeta, format_response_errors},
-    prepared::{PreparedQueries, persisted_query_not_found, persisted_query_not_found_error},
+    error::{format_response_errors, ErrorContext, ErrorFormatter, ErrorKind, ResponseMeta},
+    prepared::{persisted_query_not_found, persisted_query_not_found_error, PreparedQueries},
     request::GraphQLRequest,
     response::internal_error_response,
 };
@@ -642,10 +643,8 @@ impl Server {
                     }
                     let meta = ResponseMeta::from_request(request)
                         .with_operation_name(prepared.operation_name());
-                    let future = prepared.subscribe(variables.as_ref(), &options);
-                    return self
-                        .await_subscribe(meta, options.timeout, future, request, true)
-                        .await;
+                    let future = prepared.subscribe_with_phase(variables.as_ref(), &options);
+                    return self.await_subscribe(meta, options.timeout, future).await;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -670,15 +669,9 @@ impl Server {
         }
 
         let gql_request = request.as_gql(variables.as_ref());
-        let future = gql::subscribe(&self.inner.schema, gql_request, &options);
-        self.await_subscribe(
-            ResponseMeta::from_request(request),
-            options.timeout,
-            future,
-            request,
-            false,
-        )
-        .await
+        let future = gql::subscribe_with_phase(&self.inner.schema, gql_request, &options);
+        self.await_subscribe(ResponseMeta::from_request(request), options.timeout, future)
+            .await
     }
 
     /// Determine the operation kind a request will execute.
@@ -832,53 +825,45 @@ impl Server {
     }
 
     /// Await subscription setup, format failures and wrap the event stream.
+    ///
+    /// A setup failure reports the phase it came from, so the formatter policy does not depend on
+    /// whether an error happens to carry a response path.
     #[allow(clippy::result_large_err)]
     async fn await_subscribe<F>(
         &self,
         meta: ResponseMeta<'_>,
         timeout: Option<Duration>,
         future: F,
-        request: &GraphQLRequest,
-        prepared: bool,
     ) -> Result<SubscriptionResponse, ExecutionOutcome>
     where
-        F: Future<Output = Result<SubscriptionResponse, gql::Response>>,
+        F: Future<Output = Result<SubscriptionResponse, SubscriptionSetupError>>,
     {
         let outcome = match timeout {
             Some(timeout) => timed_subscribe(timeout, future).await,
-            None => future
-                .await
-                .map_err(|response| (response, ErrorKind::Request, false)),
+            None => future.await.map_err(SubscribeSetupFailure::Setup),
         };
         match outcome {
             Ok(subscription) => Ok(self.format_subscription(subscription, meta)),
-            Err((mut response, _kind, timed_out)) => {
-                // Setup failures before field execution are pathless request diagnostics. Root
-                // authorizer and source failures carry the root response path from `gql`, so
-                // the normal formatter classifies them as execution errors without re-running
-                // parsing, validation or coercion here.
-                let has_execution_errors = timed_out
-                    || response.errors.is_empty()
-                    || response.errors.iter().any(|error| error.path().is_some());
-                let failure = if timed_out {
-                    Some(FailureKind::Timeout)
-                } else if has_execution_errors {
-                    Some(FailureKind::Server)
-                } else if !prepared && gql::parser::parse_query(&request.query).is_err() {
-                    Some(FailureKind::Parse)
-                } else {
-                    Some(FailureKind::Request)
+            Err(failure) => {
+                let (mut response, failure_kind, kind) = match failure {
+                    SubscribeSetupFailure::Setup(error) => {
+                        let (failure, kind) = match error.phase {
+                            SetupPhase::Parse => (FailureKind::Parse, ErrorKind::Request),
+                            SetupPhase::Request => (FailureKind::Request, ErrorKind::Request),
+                            // Includes `Execution` and any future phase: fail closed.
+                            _ => (FailureKind::Server, ErrorKind::Execution),
+                        };
+                        (error.response, failure, kind)
+                    }
+                    SubscribeSetupFailure::Timeout(response) => {
+                        (response, FailureKind::Timeout, ErrorKind::Execution)
+                    }
                 };
-                self.format_response(
-                    &mut response,
-                    meta,
-                    if timed_out {
-                        ErrorKind::Execution
-                    } else {
-                        ErrorKind::Request
-                    },
-                );
-                Err(ExecutionOutcome { response, failure })
+                self.format_response(&mut response, meta, kind);
+                Err(ExecutionOutcome {
+                    response,
+                    failure: Some(failure_kind),
+                })
             }
         }
     }
@@ -910,6 +895,14 @@ impl Server {
             .boxed();
         SubscriptionResponse { stream }
     }
+}
+
+/// A subscription that failed to start, before any event was produced.
+enum SubscribeSetupFailure {
+    /// Setup failed in `gql`; the phase identifies the stage.
+    Setup(SubscriptionSetupError),
+    /// The server's own wall-clock deadline expired during setup.
+    Timeout(Response),
 }
 
 /// A failure while determining which operation a request would execute.
@@ -1045,24 +1038,20 @@ fn operation_kind_from_text(
 async fn timed_subscribe<F>(
     timeout: Duration,
     future: F,
-) -> Result<gql::SubscriptionResponse, (gql::Response, ErrorKind, bool)>
+) -> Result<gql::SubscriptionResponse, SubscribeSetupFailure>
 where
-    F: std::future::Future<Output = Result<gql::SubscriptionResponse, gql::Response>>,
+    F: std::future::Future<Output = Result<gql::SubscriptionResponse, SubscriptionSetupError>>,
 {
     // `tokio::time` panics without a runtime; core `Server` execution must still work under a
     // plain futures executor. Without a reactor we fall back to gql's cooperative deadline.
     if tokio::runtime::Handle::try_current().is_err() {
-        return future
-            .await
-            .map_err(|response| (response, ErrorKind::Request, false));
+        return future.await.map_err(SubscribeSetupFailure::Setup);
     }
     match tokio::time::timeout(timeout, future).await {
-        Ok(response) => response.map_err(|response| (response, ErrorKind::Request, false)),
-        Err(_) => Err((
-            subscribe_timeout_response(timeout),
-            ErrorKind::Execution,
-            true,
-        )),
+        Ok(response) => response.map_err(SubscribeSetupFailure::Setup),
+        Err(_) => Err(SubscribeSetupFailure::Timeout(subscribe_timeout_response(
+            timeout,
+        ))),
     }
 }
 
@@ -1071,13 +1060,11 @@ where
 async fn timed_subscribe<F>(
     _timeout: Duration,
     future: F,
-) -> Result<gql::SubscriptionResponse, (gql::Response, ErrorKind, bool)>
+) -> Result<gql::SubscriptionResponse, SubscribeSetupFailure>
 where
-    F: std::future::Future<Output = Result<gql::SubscriptionResponse, gql::Response>>,
+    F: std::future::Future<Output = Result<gql::SubscriptionResponse, SubscriptionSetupError>>,
 {
-    future
-        .await
-        .map_err(|response| (response, ErrorKind::Request, false))
+    future.await.map_err(SubscribeSetupFailure::Setup)
 }
 
 #[cfg(any(feature = "axum", feature = "sse"))]

@@ -91,17 +91,18 @@ mod value;
 pub use ast::{FieldNodes, FieldNodesIter};
 pub use error::{GraphQLError, Location, PathSegment, Response, Result};
 pub use execution::{
-    AuthorizationContext, Authorizer, ExecutionContext, ExecutionOptions, Request, ResponseStream,
-    SubscriptionResponse, execute, subscribe,
+    execute, subscribe, subscribe_with_phase, AuthorizationContext, Authorizer, ExecutionContext,
+    ExecutionOptions, Request, ResponseStream, SetupPhase, SubscriptionResponse,
+    SubscriptionSetupError,
 };
 pub use fragments::Fragments;
 pub use prepared::{
-    PreparedQuery, PreparedQueryError, PreparedQueryRegistry, PreparedQueryRegistryError,
-    execute_prepared,
+    execute_prepared, PreparedQuery, PreparedQueryError, PreparedQueryRegistry,
+    PreparedQueryRegistryError,
 };
 pub use schema::{
-    FieldTransform, Schema, SchemaBuilder, SchemaChange, SchemaDiff, SchemaError, SchemaTransform,
-    diff, is_output_subtype,
+    diff, is_output_subtype, FieldTransform, Schema, SchemaBuilder, SchemaChange, SchemaDiff,
+    SchemaError, SchemaTransform,
 };
 pub use sdl_schema::schema_from_sdl;
 pub use types::{
@@ -111,7 +112,7 @@ pub use types::{
     ScalarType, SubscribeFn, SubscriptionStream, Type, TypeKind, TypeRef, UnionType,
 };
 pub use upload::Upload;
-pub use validation::{ValidationOptions, validate};
+pub use validation::{validate, ValidationOptions};
 pub use value::{External, Object, Value};
 
 /// The version of the GraphQL specification this crate implements.
