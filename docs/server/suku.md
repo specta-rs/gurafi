@@ -588,6 +588,79 @@ Authentication answers *who* the caller is. For field-level authorization, insta
 `gql::Authorizer` with `Server::authorizer`. It runs inside `gql` immediately before each resolver
 and reports denied fields as GraphQL errors, so partial responses stay correct.
 
+### Introspection and authorization
+
+Introspection fields are authorized like ordinary fields: `__schema`, `__type`, `__typename` and
+every field of `__Schema`, `__Type`, `__Field`, `__InputValue` and `__Directive` pass through the
+authorizer. `Query.__type` receives the requested name in `AuthorizationContext::args`, so a
+name-based policy can deny it for specific types.
+
+That is not enough to hide a type. Denying `__type(name: "Secret")` still exposes `Secret`
+through `__schema { types }`, the `queryType`/`mutationType`/`subscriptionType` entry points,
+`__schema { directives { args { type } } }`, `__Type.fields`, `inputFields`, `interfaces`,
+`possibleTypes` and `ofType`, and through `__Field.type` / `__InputValue.type`. The authorizer
+does not receive the parent descriptor, so it cannot tell which type `__Type.fields` describes.
+
+A conservative policy denies the query entry points and the type-reference fields:
+
+```rust,ignore
+use gql::{AuthorizationContext, Authorizer, ExecutionOptions, GraphQLError, Value};
+
+struct ConservativeIntrospection;
+
+impl Authorizer for ConservativeIntrospection {
+    fn authorize(&self, context: &AuthorizationContext<'_>) -> Result<(), GraphQLError> {
+        let allowed = match (context.parent_type, context.field_name) {
+            ("Query", "__schema") => false,
+            ("Query", "__type") => {
+                matches!(context.args.get("name").and_then(Value::as_str), Some("Query"))
+            }
+            ("__Type", "ofType" | "possibleTypes" | "interfaces")
+            | ("__Field", "type")
+            | ("__InputValue", "type") => false,
+            _ => true,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(GraphQLError::new("introspection denied"))
+        }
+    }
+}
+
+let server = server.authorizer(ConservativeIntrospection);
+```
+
+For untrusted clients, disable introspection instead: `.introspection(false)` on `Server` (or
+`ExecutionOptions::introspection(false)` when calling `gql` directly) is the only complete way to
+hide type names from a client.
+
+When introspection must stay available, enforce it per caller from the request context. This
+variant denies every `Query` field whose name starts with `__` for untrusted contexts:
+
+```rust,ignore
+use gql::{AuthorizationContext, Authorizer, GraphQLError};
+
+struct Caller {
+    untrusted: bool,
+}
+
+struct CallerPolicy;
+
+impl Authorizer for CallerPolicy {
+    fn authorize(&self, context: &AuthorizationContext<'_>) -> Result<(), GraphQLError> {
+        let untrusted = context
+            .context
+            .data::<Caller>()
+            .is_some_and(|caller| caller.untrusted);
+        if untrusted && context.parent_type == "Query" && context.field_name.starts_with("__") {
+            return Err(GraphQLError::new("introspection denied"));
+        }
+        Ok(())
+    }
+}
+```
+
 ## Batches
 
 Batching is not part of the GraphQL over HTTP specification (the specification has a future

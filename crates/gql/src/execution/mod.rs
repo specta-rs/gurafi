@@ -46,6 +46,11 @@ pub struct ExecutionOptions {
     /// The root value passed to root field resolvers.
     pub root_value: Value,
     /// Whether `__schema` and `__type` introspection fields may be used.
+    ///
+    /// Disabling introspection is the only complete way to hide type names from a client: a
+    /// name-based authorizer policy that denies `Query.__type` still leaves the type reachable
+    /// through `__schema` and type-reference fields. See the introspection section on
+    /// [`Authorizer`].
     pub introspection: bool,
     /// An optional field authorization hook.
     pub authorizer: Option<Arc<dyn Authorizer>>,
@@ -248,6 +253,10 @@ impl ExecutionContext {
 }
 
 /// Information passed to an [`Authorizer`] for each field.
+///
+/// For introspection fields, [`AuthorizationContext::parent_type`] is the introspection type
+/// (`__Type`, `__Field`, ...), not the type being described. See the introspection section on
+/// [`Authorizer`].
 pub struct AuthorizationContext<'a> {
     /// The execution context.
     pub context: &'a ExecutionContext,
@@ -280,6 +289,51 @@ impl fmt::Debug for AuthorizationContext<'_> {
 /// Authentication (who the caller is) belongs to the HTTP layer. Authorization (whether this
 /// caller may see this field) is enforced here, immediately before a resolver runs, so a denied
 /// field behaves like a resolver error: it is nulled in the response and reported in `errors`.
+///
+/// # Introspection
+///
+/// Introspection fields are authorized like any other field: `__schema`, `__type`, `__typename`
+/// and every field of `__Schema`, `__Type`, `__Field`, `__InputValue` and `__Directive` call
+/// [`Authorizer::authorize`]. For `Query.__type` the coerced name is in
+/// [`AuthorizationContext::args`].
+///
+/// A name-based `__type` policy cannot hide a type. The authorizer does not receive the parent
+/// descriptor, so it cannot tell which type `__Type.fields` describes, and the type remains
+/// reachable through `__schema { types }`, the `queryType`/`mutationType`/`subscriptionType`
+/// entry points, `__schema { directives { args { type } } }`, `__Type.fields`,
+/// `inputFields`, `interfaces`, `possibleTypes` and `ofType`, and `__Field.type` /
+/// `__InputValue.type`. A conservative policy denies those paths:
+///
+/// ```
+/// use gql::{AuthorizationContext, Authorizer, ExecutionOptions, GraphQLError, Value};
+///
+/// struct ConservativeIntrospection;
+///
+/// impl Authorizer for ConservativeIntrospection {
+///     fn authorize(&self, context: &AuthorizationContext<'_>) -> Result<(), GraphQLError> {
+///         let allowed = match (context.parent_type, context.field_name) {
+///             ("Query", "__schema") => false,
+///             ("Query", "__type") => {
+///                 matches!(context.args.get("name").and_then(Value::as_str), Some("Query"))
+///             }
+///             ("__Type", "ofType" | "possibleTypes" | "interfaces")
+///             | ("__Field", "type")
+///             | ("__InputValue", "type") => false,
+///             _ => true,
+///         };
+///         if allowed {
+///             Ok(())
+///         } else {
+///             Err(GraphQLError::new("introspection denied"))
+///         }
+///     }
+/// }
+///
+/// let _options = ExecutionOptions::default().authorizer(ConservativeIntrospection);
+/// ```
+///
+/// For untrusted clients, disabling introspection with [`ExecutionOptions::introspection`] is the
+/// only complete way to hide type names from a client.
 pub trait Authorizer: Send + Sync {
     /// Decide whether a field may be resolved, synchronously.
     ///

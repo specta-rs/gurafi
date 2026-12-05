@@ -230,6 +230,11 @@ The schema supports the standard `__schema`, `__type` and `__typename` fields. U
 `schema.sdl()` to print the schema definition language document, or let a client run an
 introspection query through `suku`.
 
+Introspection is authorized like any other field, and a name-based `__type` policy alone does not
+hide a type. See [Introspection and authorization](../server/suku.md#introspection-and-authorization)
+for the paths that expose type names and a conservative policy, and use
+`Server::introspection(false)` for untrusted clients.
+
 ## Next
 
 - [Interfaces](interfaces.md)

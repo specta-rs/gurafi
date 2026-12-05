@@ -109,6 +109,9 @@ through the same `Server`, so limits and error formatting cannot drift between t
 (`Authorization`, cookies, middleware extensions) before the socket is accepted. Every operation
 on that connection uses the same `Context`; nothing in `connection_init` can widen it. Use a
 `gql::Authorizer` or check expiry inside resolvers when credentials can change mid-connection.
+Introspection goes through the same hook; see
+[Introspection and authorization](../../docs/server/suku.md#introspection-and-authorization)
+before relying on a name-based `__type` policy.
 
 WebSocket upgrades are not subject to a CORS preflight, and browsers attach cookies to the
 handshake. If cookie authentication is enabled, validate the `Origin` header (or require a token)

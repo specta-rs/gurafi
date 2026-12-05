@@ -72,6 +72,10 @@ complexity limits, introspection policy, authorization, timeouts and null propag
 execution. `PreparedQueryRegistry` builds a named set with duplicate-id detection, and
 `gql::execute_prepared` is the free-function form of `PreparedQuery::execute`.
 
+Introspection is authorized like any other field; see
+[Introspection and authorization](../../docs/server/suku.md#introspection-and-authorization) for
+the paths that can expose a type name.
+
 Preparation is done against one schema instance. Cloning a schema shares that instance, but two
 separately built schemas do not compare equal: use [`Schema::ptr_eq`] when the distinction matters.
 A prepared query stores its schema, so callers that dispatch prepared work next to a different

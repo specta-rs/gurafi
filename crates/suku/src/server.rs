@@ -199,6 +199,11 @@ impl Server {
     }
 
     /// Enable or disable `__schema` and `__type` introspection fields.
+    ///
+    /// The setting applies server-wide to every caller. To vary introspection per caller, an
+    /// [`Authorizer`] must deny `Query.__schema` and `Query.__type` based on the request
+    /// context. A name-based `__type` policy alone does not hide a type: it remains reachable
+    /// through `__schema` and the type-reference fields described on [`Authorizer`].
     #[must_use]
     pub fn introspection(mut self, enabled: bool) -> Self {
         self.inner_mut().introspection = enabled;
@@ -300,6 +305,11 @@ impl Server {
     }
 
     /// Install a field-level authorizer.
+    ///
+    /// The authorizer runs for every field, including introspection. Hiding a type requires
+    /// denying `Query.__schema` and the type-reference fields as well as `Query.__type(name:
+    /// ...)`, or disabling introspection server-wide with [`Server::introspection`]. See the
+    /// introspection section on [`Authorizer`].
     #[must_use]
     pub fn authorizer(mut self, authorizer: impl Authorizer + 'static) -> Self {
         self.inner_mut().authorizer = Some(Arc::new(authorizer));
