@@ -56,7 +56,10 @@ use futures::{Stream, StreamExt as _};
 use gql::{Response, ast::OperationKind};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::{
+    sync::mpsc,
+    task::{AbortHandle, JoinSet},
+};
 
 use crate::{
     Context, GraphQLRequest, Server,
@@ -112,9 +115,10 @@ pub struct WsConfig {
     ///
     /// Defaults to 10 seconds.
     pub connection_init_timeout: Option<Duration>,
-    /// Maximum concurrent operations (queries, mutations and subscriptions) per connection.
+    /// Maximum operations (queries, mutations and subscriptions) per connection.
     ///
-    /// `0` disables the limit. Defaults to 32.
+    /// The limit counts operations whose task is still running, including recently completed or
+    /// aborted operations that have not stopped yet. `0` disables the limit. Defaults to 32.
     pub max_operations: usize,
     /// Maximum size of one protocol message in bytes.
     ///
@@ -304,7 +308,34 @@ struct ActiveOperation {
     handle: AbortHandle,
 }
 
-type ActiveIds = Mutex<HashMap<String, u64>>;
+/// Per-connection operation bookkeeping.
+///
+/// `live` counts spawned tasks that have not released their slot yet, which can exceed
+/// `ids.len()` after a client `complete`: abort only requests cancellation, so a resolver blocked
+/// in a thread or a non-yielding loop keeps running for a while. The invariant is
+/// `ids.len() <= live`.
+#[derive(Default)]
+struct OperationState {
+    /// id -> sequence currently owning it.
+    ids: HashMap<String, u64>,
+    /// Spawned tasks not yet released.
+    live: usize,
+    /// Set on shutdown; no further messages may be emitted.
+    closed: bool,
+}
+
+type ActiveOps = Mutex<OperationState>;
+
+/// How long admission waits for aborted tasks to unwind before counting them against the cap.
+const ADMISSION_GRACE: Duration = Duration::from_millis(100);
+/// Upper bound on joining operation tasks after the connection loop exits.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+enum Admission {
+    Duplicate,
+    Rejected,
+    Admitted,
+}
 
 struct Done {
     id: String,
@@ -321,12 +352,13 @@ async fn run_connection<S>(
 ) where
     S: Stream<Item = WsInput> + Unpin + Send + 'static,
 {
-    let active_ids = Arc::new(ActiveIds::default());
+    let active_ids = Arc::new(ActiveOps::default());
     let mut tasks: HashMap<String, ActiveOperation> = HashMap::new();
+    let mut joins: JoinSet<()> = JoinSet::new();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
     let mut sequence = 0u64;
 
-    loop {
+    let exit = loop {
         tokio::select! {
             biased;
             done = done_rx.recv() => {
@@ -339,77 +371,64 @@ async fn run_connection<S>(
                     }
                 }
             }
+            Some(_) = joins.join_next(), if !joins.is_empty() => {}
             input = incoming.next() => {
                 let Some(input) = input else {
-                    break;
+                    break None;
                 };
                 let text = match input {
-                    WsInput::Close => break,
+                    WsInput::Close => break None,
                     WsInput::Invalid(reason) => {
-                        close(&outgoing, CLOSE_BAD_REQUEST, &reason).await;
-                        break;
+                        break Some((CLOSE_BAD_REQUEST, reason));
                     }
                     WsInput::Text(text) => text,
                 };
                 if too_large(&text, max_message_bytes) {
-                    close(
-                        &outgoing,
+                    break Some((
                         CLOSE_BAD_REQUEST,
-                        "Protocol message exceeds the configured size limit",
-                    )
-                    .await;
-                    break;
+                        "Protocol message exceeds the configured size limit".to_owned(),
+                    ));
                 }
                 let message = match parse_message(&text) {
                     Ok(message) => message,
                     Err(()) => {
-                        close(&outgoing, CLOSE_BAD_REQUEST, "Invalid protocol message").await;
-                        break;
+                        break Some((CLOSE_BAD_REQUEST, "Invalid protocol message".to_owned()));
                     }
                 };
                 match message {
                     ClientMessage::ConnectionInit => {
-                        close(
-                            &outgoing,
+                        break Some((
                             CLOSE_TOO_MANY_INIT,
-                            "Too many initialisation requests",
-                        )
-                        .await;
-                        break;
+                            "Too many initialisation requests".to_owned(),
+                        ));
                     }
                     ClientMessage::Ping { payload } => send_pong(&outgoing, payload).await,
                     ClientMessage::Pong => {}
                     ClientMessage::Subscribe { id, payload } => {
                         if id.is_empty() {
-                            close(&outgoing, CLOSE_BAD_REQUEST, "Operation id must not be empty")
-                                .await;
-                            break;
+                            break Some((
+                                CLOSE_BAD_REQUEST,
+                                "Operation id must not be empty".to_owned(),
+                            ));
                         }
-                        let admitted = {
-                            let mut ids = lock_ids(&active_ids);
-                            if ids.contains_key(&id) {
-                                None
-                            } else if config.max_operations != 0
-                                && ids.len() >= config.max_operations
-                            {
-                                Some(false)
-                            } else {
-                                sequence += 1;
-                                ids.insert(id.clone(), sequence);
-                                Some(true)
-                            }
-                        };
+                        let admitted = admit(
+                            &active_ids,
+                            &id,
+                            config.max_operations,
+                            &mut sequence,
+                            &mut tasks,
+                            &mut joins,
+                            &mut done_rx,
+                        )
+                        .await;
                         match admitted {
-                            None => {
-                                close(
-                                    &outgoing,
+                            Admission::Duplicate => {
+                                break Some((
                                     CLOSE_SUBSCRIBER_EXISTS,
-                                    "Subscriber for this id already exists",
-                                )
-                                .await;
-                                break;
+                                    "Subscriber for this id already exists".to_owned(),
+                                ));
                             }
-                            Some(false) => {
+                            Admission::Rejected => {
                                 let mut response = Response::error(gql::GraphQLError::new(format!(
                                     "The connection already has {} active operations.",
                                     config.max_operations
@@ -428,24 +447,25 @@ async fn run_connection<S>(
                                 )
                                 .await;
                             }
-                            Some(true) => {
-                                let handle = tokio::spawn(run_operation(
-                                    OperationTask {
-                                        server: server.clone(),
-                                        request: payload,
-                                        context: context.clone(),
-                                        id: id.clone(),
-                                        sequence,
-                                        outgoing: outgoing.clone(),
-                                        done: done_tx.clone(),
-                                        active: Arc::clone(&active_ids),
-                                    },
-                                ));
+                            Admission::Admitted => {
+                                // The guard is built before spawning so a task aborted before its
+                                // first poll still releases its max_operations slot.
+                                let task = operation_task(
+                                    server.clone(),
+                                    payload,
+                                    context.clone(),
+                                    id.clone(),
+                                    sequence,
+                                    outgoing.clone(),
+                                    done_tx.clone(),
+                                    Arc::clone(&active_ids),
+                                );
+                                let handle = joins.spawn(run_operation(task));
                                 tasks.insert(
                                     id,
                                     ActiveOperation {
                                         sequence,
-                                        handle: handle.abort_handle(),
+                                        handle,
                                     },
                                 );
                             }
@@ -455,15 +475,83 @@ async fn run_connection<S>(
                         if let Some(active) = tasks.remove(&id) {
                             active.handle.abort();
                         }
-                        lock_ids(&active_ids).remove(&id);
+                        // Only the guard decrements `live`; an aborted task may still be running.
+                        lock_state(&active_ids).ids.remove(&id);
                     }
                 }
             }
         }
-    }
+    };
 
-    for active in tasks.into_values() {
-        active.handle.abort();
+    // No message may be emitted after this point. Tasks that ignore abort keep their slot (and
+    // their `live` count) until they observe `closed` and unwind.
+    {
+        let mut state = lock_state(&active_ids);
+        state.closed = true;
+        state.ids.clear();
+    }
+    joins.abort_all();
+    if let Some((code, reason)) = exit {
+        close(&outgoing, code, &reason).await;
+    }
+    let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, async {
+        while joins.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+/// Admit a subscription, waiting briefly for aborted tasks to unwind when only they hold slots.
+///
+/// A genuinely active operation (one still present in `ids`) fills the cap immediately. If `live`
+/// is full but `ids.len()` is not, the extra slots belong to tasks that were completed or aborted
+/// but have not stopped yet; give them up to [`ADMISSION_GRACE`] to release.
+async fn admit(
+    active_ids: &ActiveOps,
+    id: &str,
+    max_operations: usize,
+    sequence: &mut u64,
+    tasks: &mut HashMap<String, ActiveOperation>,
+    joins: &mut JoinSet<()>,
+    done_rx: &mut mpsc::UnboundedReceiver<Done>,
+) -> Admission {
+    let deadline = tokio::time::Instant::now() + ADMISSION_GRACE;
+    loop {
+        {
+            let mut state = lock_state(active_ids);
+            if state.ids.contains_key(id) {
+                return Admission::Duplicate;
+            }
+            if max_operations != 0 && state.ids.len() >= max_operations {
+                return Admission::Rejected;
+            }
+            if max_operations == 0 || state.live < max_operations {
+                *sequence += 1;
+                state.ids.insert(id.to_owned(), *sequence);
+                state.live += 1;
+                return Admission::Admitted;
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Admission::Rejected;
+        }
+        tokio::select! {
+            done = done_rx.recv() => {
+                if let Some(done) = done {
+                    if tasks
+                        .get(&done.id)
+                        .is_some_and(|active| active.sequence == done.sequence)
+                    {
+                        tasks.remove(&done.id);
+                    }
+                }
+            }
+            joined = joins.join_next(), if !joins.is_empty() => {
+                let _ = joined;
+            }
+            _ = tokio::time::sleep(remaining) => {}
+        }
     }
 }
 
@@ -474,53 +562,99 @@ struct OperationTask {
     id: String,
     sequence: u64,
     outgoing: mpsc::Sender<WsOutput>,
-    done: mpsc::UnboundedSender<Done>,
-    active: Arc<ActiveIds>,
+    active: Arc<ActiveOps>,
+    guard: FinishGuard,
 }
 
-/// Releases the operation's ID if it still owns it, and notifies the connection even on abort or panic.
+fn operation_task(
+    server: Server,
+    request: GraphQLRequest,
+    context: Context,
+    id: String,
+    sequence: u64,
+    outgoing: mpsc::Sender<WsOutput>,
+    done: mpsc::UnboundedSender<Done>,
+    active: Arc<ActiveOps>,
+) -> OperationTask {
+    let guard = FinishGuard {
+        id: id.clone(),
+        sequence,
+        outgoing: outgoing.clone(),
+        done: done.clone(),
+        active: Arc::clone(&active),
+        released: false,
+        finished: false,
+    };
+    OperationTask {
+        server,
+        request,
+        context,
+        id,
+        sequence,
+        outgoing,
+        active,
+        guard,
+    }
+}
+
+/// Releases the operation's id and live slot if it still owns them, and notifies the connection
+/// even on abort or panic.
 struct FinishGuard {
     id: String,
     sequence: u64,
     outgoing: mpsc::Sender<WsOutput>,
     done: mpsc::UnboundedSender<Done>,
-    active: Arc<ActiveIds>,
-    removed: bool,
+    active: Arc<ActiveOps>,
+    released: bool,
     finished: bool,
 }
 
 impl FinishGuard {
-    fn new(task: &OperationTask) -> Self {
-        Self {
-            id: task.id.clone(),
-            sequence: task.sequence,
-            outgoing: task.outgoing.clone(),
-            done: task.done.clone(),
-            active: Arc::clone(&task.active),
-            removed: false,
-            finished: false,
-        }
-    }
-
-    fn remove_id(&mut self) {
-        if !self.removed {
-            let mut ids = lock_ids(&self.active);
-            // The connection can reuse this ID before an aborted task's guard drops.
-            if ids.get(&self.id) == Some(&self.sequence) {
-                ids.remove(&self.id);
+    fn release(&mut self, state: &mut OperationState) {
+        if !self.released {
+            // The connection can reuse this id before an aborted task's guard drops.
+            if state.ids.get(&self.id) == Some(&self.sequence) {
+                state.ids.remove(&self.id);
             }
-            self.removed = true;
+            state.live = state.live.saturating_sub(1);
+            self.released = true;
         }
     }
 
     async fn finish(mut self, final_message: Option<String>) {
-        // Release the id before the final message reaches the client: once it observes
-        // `complete`/`error` it is allowed to reuse it.
-        self.remove_id();
-        if let Some(message) = final_message {
-            let _ = self.outgoing.send(WsOutput::Text(message)).await;
+        // Reserve before taking the std lock; a permit cannot be held across the lock and the
+        // lock must never be held across an await. The sender is cloned so the permit does not
+        // keep `self` borrowed while `release` mutates the guard.
+        let outgoing = self.outgoing.clone();
+        let permit = match final_message {
+            Some(message) => match outgoing.reserve().await {
+                Ok(permit) => Some((permit, message)),
+                // The transport closed; the id and slot still have to be released.
+                Err(_) => None,
+            },
+            None => None,
+        };
+
+        {
+            let active = Arc::clone(&self.active);
+            let mut state = lock_state(&active);
+            if let Some((permit, message)) = permit {
+                // A stale final message must not land on an id now owned by a successor, nor be
+                // emitted after shutdown.
+                if state.ids.get(&self.id) == Some(&self.sequence) && !state.closed {
+                    permit.send(WsOutput::Text(message));
+                }
+            }
+            // Id and slot are released in the same lock hold. Once the client observes
+            // `complete`/`error` it may immediately reuse the id.
+            self.release(&mut state);
         }
+
         self.finished = true;
+        self.notify();
+    }
+
+    fn notify(&self) {
         let _ = self.done.send(Done {
             id: self.id.clone(),
             sequence: self.sequence,
@@ -533,22 +667,45 @@ impl Drop for FinishGuard {
         if self.finished {
             return;
         }
-        self.remove_id();
-        let _ = self.done.send(Done {
-            id: self.id.clone(),
-            sequence: self.sequence,
-        });
+        {
+            let active = Arc::clone(&self.active);
+            let mut state = lock_state(&active);
+            self.release(&mut state);
+        }
+        self.notify();
     }
 }
 
+/// Reserve capacity, then send only while the id still belongs to this task. Reserving before the
+/// lock keeps the std mutex out of await points.
+async fn send_owned(
+    outgoing: &mpsc::Sender<WsOutput>,
+    active: &ActiveOps,
+    id: &str,
+    sequence: u64,
+    message: String,
+) -> bool {
+    let Ok(permit) = outgoing.reserve().await else {
+        return false;
+    };
+    let state = lock_state(active);
+    if state.closed || state.ids.get(id) != Some(&sequence) {
+        return false;
+    }
+    permit.send(WsOutput::Text(message));
+    true
+}
+
 async fn run_operation(task: OperationTask) {
-    let guard = FinishGuard::new(&task);
     let OperationTask {
         server,
         request,
         context,
         id,
+        sequence,
         outgoing,
+        active,
+        guard,
         ..
     } = task;
 
@@ -568,7 +725,7 @@ async fn run_operation(task: OperationTask) {
                 let mut stream = subscription.stream;
                 while let Some(response) = stream.next().await {
                     let message = next_message(&server, meta, &id, &response);
-                    if outgoing.send(WsOutput::Text(message)).await.is_err() {
+                    if !send_owned(&outgoing, &active, &id, sequence, message).await {
                         return;
                     }
                 }
@@ -588,11 +745,8 @@ async fn run_operation(task: OperationTask) {
         let message = error_message(&server, meta, &id, &response);
         guard.finish(Some(message)).await;
     } else {
-        if outgoing
-            .send(WsOutput::Text(next_message(&server, meta, &id, &response)))
-            .await
-            .is_err()
-        {
+        let message = next_message(&server, meta, &id, &response);
+        if !send_owned(&outgoing, &active, &id, sequence, message).await {
             return;
         }
         guard.finish(Some(complete_message(&id))).await;
@@ -746,8 +900,8 @@ async fn close(outgoing: &mpsc::Sender<WsOutput>, code: u16, reason: &str) {
         .await;
 }
 
-fn lock_ids(ids: &ActiveIds) -> MutexGuard<'_, HashMap<String, u64>> {
-    ids.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock_state(ops: &ActiveOps) -> MutexGuard<'_, OperationState> {
+    ops.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Adapt an Axum WebSocket to [`serve`].
@@ -809,7 +963,11 @@ mod tests {
     #[test]
     fn stale_finish_guard_does_not_release_reused_id() {
         let id = "reused".to_owned();
-        let active = Arc::new(Mutex::new(HashMap::from([(id.clone(), 1)])));
+        let active = Arc::new(Mutex::new(OperationState {
+            ids: HashMap::from([(id.clone(), 1)]),
+            live: 2,
+            closed: false,
+        }));
         let (outgoing, _receiver) = mpsc::channel(1);
         let (done, mut done_rx) = mpsc::unbounded_channel();
         let guard = |sequence| FinishGuard {
@@ -818,21 +976,32 @@ mod tests {
             outgoing: outgoing.clone(),
             done: done.clone(),
             active: Arc::clone(&active),
-            removed: false,
+            released: false,
             finished: false,
         };
 
         let old = guard(1);
-        lock_ids(&active).remove(&id);
-        lock_ids(&active).insert(id.clone(), 2);
+        {
+            let mut state = lock_state(&active);
+            state.ids.remove(&id);
+            state.ids.insert(id.clone(), 2);
+        }
         let replacement = guard(2);
 
         drop(old);
-        assert_eq!(lock_ids(&active).get(&id), Some(&2));
+        {
+            let state = lock_state(&active);
+            assert_eq!(state.ids.get(&id), Some(&2));
+            assert_eq!(state.live, 1);
+        }
         assert_eq!(done_rx.try_recv().expect("old task completion").sequence, 1);
 
         drop(replacement);
-        assert!(!lock_ids(&active).contains_key(&id));
+        {
+            let state = lock_state(&active);
+            assert!(!state.ids.contains_key(&id));
+            assert_eq!(state.live, 0);
+        }
         assert_eq!(
             done_rx.try_recv().expect("replacement completion").sequence,
             2
